@@ -713,3 +713,25 @@ func TestNullableLargeListSomeNullEntriesSomeNullLists(t *testing.T) {
 	assert.Equal(t, []int16{0, 3, 3, 3, 1, 1, 0, 0, 3, 3, 2}, result.defLevels)
 	assert.Equal(t, []int16{0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0}, result.repLevels)
 }
+
+// A nullable leaf without nulls must stay nullable, or the writer assumes
+// parent nulls and takes the slower spaced path.
+func TestNullablePrimitiveNoNullsKeepsLeafNullable(t *testing.T) {
+	bldr := array.NewInt64Builder(memory.DefaultAllocator)
+	defer bldr.Release()
+	bldr.AppendValues([]int64{1, 2, 3}, nil)
+	arr := bldr.NewInt64Array()
+	defer arr.Release()
+
+	mp, err := newMultipathLevelBuilder(arr, true)
+	require.NoError(t, err)
+	defer mp.Release()
+
+	ctx := arrowCtxFromContext(NewArrowWriteContext(context.Background(), nil))
+	result, err := mp.write(0, ctx)
+	require.NoError(t, err)
+	defer result.Release()
+
+	assert.True(t, result.leafIsNullable)
+	assert.Equal(t, []int16{1, 1, 1}, result.defLevels)
+}

@@ -475,7 +475,6 @@ func (p *pathBuilder) addTerminalInfo(arr arrow.Array) {
 	// the null bitmap twice.
 	if lazyNoNulls(arr) {
 		p.info.path = append(p.info.path, &allPresentTerminalNode{p.info.maxDefLevel})
-		p.info.leafIsNullable = false
 	} else if lazyNullCount(arr) == int64(arr.Len()) {
 		p.info.path = append(p.info.path, &allNullsTerminalNode{p.info.maxDefLevel - 1, -1})
 	} else {
