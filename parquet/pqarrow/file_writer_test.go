@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/stretchr/testify/assert"
@@ -487,4 +489,41 @@ func sinkFailureLimits(t *testing.T, full *writeOffsetsSink) []int {
 	}
 	slices.Sort(limits)
 	return slices.Compact(limits)
+}
+
+func TestWriteBufferedParallelMatchesSerial(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "tags", Type: arrow.ListOf(arrow.BinaryTypes.String), Nullable: true},
+		{Name: "point", Type: arrow.StructOf(
+			arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Float64},
+			arrow.Field{Name: "y", Type: arrow.PrimitiveTypes.Float64},
+		), Nullable: true},
+	}, nil)
+	var sb strings.Builder
+	sb.WriteString("[")
+	for i := range 5000 {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `{"id": %d, "name": "n%d", "tags": ["a%d", "b"], "point": {"x": %d.5, "y": 1}}`, i, i%97, i%13, i)
+	}
+	sb.WriteString("]")
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, schema, strings.NewReader(sb.String()))
+	require.NoError(t, err)
+	defer rec.Release()
+
+	write := func(procs int) []byte {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+		var buf bytes.Buffer
+		props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd), parquet.WithDictionaryDefault(true))
+		w, err := pqarrow.NewFileWriter(schema, &buf, props, pqarrow.DefaultWriterProps())
+		require.NoError(t, err)
+		require.NoError(t, w.WriteBuffered(rec))
+		require.NoError(t, w.Close())
+		return buf.Bytes()
+	}
+
+	assert.Equal(t, write(1), write(4), "parallel column writes must produce the same file as serial ones")
 }

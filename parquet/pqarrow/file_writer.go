@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/flight"
@@ -31,6 +32,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
+	"golang.org/x/sync/errgroup"
 )
 
 // normalizeFieldForParquet recursively normalizes an Arrow field so that its
@@ -329,7 +331,13 @@ func (fw *FileWriter) WriteBuffered(rec arrow.RecordBatch) error {
 		}
 	}
 	if int64(curRows)+rec.NumRows() <= maxRows {
-		if err := fw.writeRecordBatchColumns(rec); err != nil {
+		// Columns of a buffered row group have independent writers, so
+		// encode and compress them in parallel.
+		write := fw.writeRecordBatchColumns
+		if workers := min(int(rec.NumCols()), runtime.GOMAXPROCS(0)); workers > 1 {
+			write = func(rec arrow.RecordBatch) error { return fw.writeColumnsParallel(rec, workers) }
+		}
+		if err := write(rec); err != nil {
 			fw.Close()
 			return err
 		}
@@ -427,6 +435,30 @@ func (fw *FileWriter) writeRecordBatchColumns(rec arrow.RecordBatch) error {
 		}
 	}
 	return nil
+}
+
+func (fw *FileWriter) writeColumnsParallel(rec arrow.RecordBatch, workers int) error {
+	acws := make([]arrowColumnWriter, rec.NumCols())
+	for i, col := range rec.Columns() {
+		chunked := arrow.NewChunked(col.DataType(), []arrow.Array{col})
+		defer chunked.Release()
+		acw, err := newArrowColumnWriter(chunked, 0, int64(col.Len()), fw.manifest, fw.rgw, fw.colIdx)
+		if err != nil {
+			return err
+		}
+		acws[i] = acw
+		fw.colIdx += acw.leafCount
+	}
+
+	var g errgroup.Group
+	g.SetLimit(workers)
+	for i := range acws {
+		g.Go(func() error {
+			// Each goroutine needs its own scratch buffers.
+			return acws[i].Write(NewArrowWriteContext(fw.ctx, &fw.arrowProps))
+		})
+	}
+	return g.Wait()
 }
 
 func (fw *FileWriter) writeRecordBatchRange(columns []*arrow.Chunked, offset, size int64) error {
