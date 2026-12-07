@@ -24,6 +24,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/flight"
@@ -31,6 +33,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
+	"golang.org/x/sync/errgroup"
 )
 
 // normalizeFieldForParquet recursively normalizes an Arrow field so that its
@@ -306,6 +309,10 @@ func (fw *FileWriter) NumRows() int {
 //
 // More memory is utilized compared to Write as the whole row group data is kept in memory before it's written
 // since Parquet files must have an entire column written before writing the next column.
+//
+// When the record fits in the current row group, its columns are encoded and
+// compressed concurrently, up to GOMAXPROCS at a time. The allocator from
+// WithAllocator must be safe for concurrent use.
 func (fw *FileWriter) WriteBuffered(rec arrow.RecordBatch) error {
 	if fw.closed {
 		return fmt.Errorf("WriteBuffered called on already closed FileWriter")
@@ -421,12 +428,56 @@ func releaseChunkedRecordColumns(columns []*arrow.Chunked) {
 }
 
 func (fw *FileWriter) writeRecordBatchColumns(rec arrow.RecordBatch) error {
+	// Columns of a buffered row group have independent writers.
+	if workers := min(int(rec.NumCols()), runtime.GOMAXPROCS(0)); workers > 1 && fw.rgw.Buffered() {
+		return fw.writeColumnsParallel(rec, workers)
+	}
 	for i := 0; i < int(rec.NumCols()); i++ {
 		if err := fw.WriteColumnData(rec.Column(i)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (fw *FileWriter) writeColumnsParallel(rec arrow.RecordBatch, workers int) error {
+	columns := newChunkedRecordColumns(rec)
+	defer releaseChunkedRecordColumns(columns)
+	acws := make([]arrowColumnWriter, 0, len(columns))
+	for _, col := range columns {
+		acw, err := newArrowColumnWriter(col, 0, int64(col.Len()), fw.manifest, fw.rgw, fw.colIdx)
+		if err != nil {
+			for i := range acws {
+				acws[i].release()
+			}
+			return err
+		}
+		acws = append(acws, acw)
+		fw.colIdx += acw.leafCount
+	}
+
+	var (
+		g    errgroup.Group
+		next atomic.Int64
+	)
+	for range workers {
+		g.Go(func() (err error) {
+			defer func() {
+				if pErr := recover(); pErr != nil {
+					err = utils.FormatRecoveredError("panic while writing", pErr)
+				}
+			}()
+			// Each worker needs its own scratch buffers.
+			ctx := NewArrowWriteContext(fw.ctx, &fw.arrowProps)
+			for i := next.Add(1) - 1; i < int64(len(acws)); i = next.Add(1) - 1 {
+				if err := acws[i].Write(ctx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 func (fw *FileWriter) writeRecordBatchRange(columns []*arrow.Chunked, offset, size int64) error {
