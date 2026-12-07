@@ -529,3 +529,62 @@ func TestWriteBufferedParallelMatchesSerial(t *testing.T) {
 
 	assert.Equal(t, write(1), write(4), "parallel column writes must produce the same file as serial ones")
 }
+
+func TestWriteBufferedParallelEncryptedRoundTrip(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	names := []string{"a", "b", "c", "d"}
+	fields := make([]arrow.Field, len(names))
+	encCols := parquet.ColumnPathToEncryptionPropsMap{}
+	decCols := parquet.ColumnPathToDecryptionPropsMap{}
+	for i, n := range names {
+		fields[i] = arrow.Field{Name: n, Type: arrow.PrimitiveTypes.Int64, Nullable: true}
+		key := strings.Repeat(n, 16)
+		encCols[n] = parquet.NewColumnEncryptionProperties(n, parquet.WithKey(key))
+		decCols[n] = parquet.NewColumnDecryptionProperties(n, parquet.WithDecryptKey(key))
+	}
+	sc := arrow.NewSchema(fields, nil)
+	bldr := array.NewRecordBuilder(mem, sc)
+	defer bldr.Release()
+	for c := range names {
+		for r := range 1000 {
+			bldr.Field(c).(*array.Int64Builder).Append(int64(r * (c + 1)))
+		}
+	}
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+
+	footerKey := strings.Repeat("f", 16)
+	var buf bytes.Buffer
+	wr, err := pqarrow.NewFileWriter(sc, &buf,
+		parquet.NewWriterProperties(parquet.WithAllocator(mem), parquet.WithCompression(compress.Codecs.Zstd),
+			parquet.WithEncryptionProperties(parquet.NewFileEncryptionProperties(footerKey, parquet.WithEncryptedColumns(encCols)))),
+		pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(mem)))
+	require.NoError(t, err)
+	require.NoError(t, wr.WriteBuffered(rec))
+	require.NoError(t, wr.WriteBuffered(rec))
+	require.NoError(t, wr.Close())
+
+	props := parquet.NewReaderProperties(mem)
+	props.FileDecryptProps = parquet.NewFileDecryptionProperties(parquet.WithFooterKey(footerKey), parquet.WithColumnKeys(decCols))
+	pf, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()), file.WithReadProps(props))
+	require.NoError(t, err)
+	defer pf.Close()
+	fr, err := pqarrow.NewFileReader(pf, pqarrow.ArrowReadProperties{}, mem)
+	require.NoError(t, err)
+	tbl, err := fr.ReadTable(context.Background())
+	require.NoError(t, err)
+	defer tbl.Release()
+
+	require.EqualValues(t, 2*rec.NumRows(), tbl.NumRows())
+	for c := range names {
+		var got []int64
+		for _, chunk := range tbl.Column(c).Data().Chunks() {
+			got = append(got, chunk.(*array.Int64).Int64Values()...)
+		}
+		want := append(rec.Column(c).(*array.Int64).Int64Values(), rec.Column(c).(*array.Int64).Int64Values()...)
+		assert.Equal(t, want, got, "column %s", names[c])
+	}
+}
