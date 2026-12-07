@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/flight"
@@ -335,13 +336,7 @@ func (fw *FileWriter) WriteBuffered(rec arrow.RecordBatch) error {
 		}
 	}
 	if int64(curRows)+rec.NumRows() <= maxRows {
-		// Columns of a buffered row group have independent writers, so
-		// encode and compress them in parallel.
-		write := fw.writeRecordBatchColumns
-		if workers := min(int(rec.NumCols()), runtime.GOMAXPROCS(0)); workers > 1 {
-			write = func(rec arrow.RecordBatch) error { return fw.writeColumnsParallel(rec, workers) }
-		}
-		if err := write(rec); err != nil {
+		if err := fw.writeRecordBatchColumns(rec); err != nil {
 			fw.Close()
 			return err
 		}
@@ -433,6 +428,10 @@ func releaseChunkedRecordColumns(columns []*arrow.Chunked) {
 }
 
 func (fw *FileWriter) writeRecordBatchColumns(rec arrow.RecordBatch) error {
+	// Columns of a buffered row group have independent writers.
+	if workers := min(int(rec.NumCols()), runtime.GOMAXPROCS(0)); workers > 1 && fw.rgw.Buffered() {
+		return fw.writeColumnsParallel(rec, workers)
+	}
 	for i := 0; i < int(rec.NumCols()); i++ {
 		if err := fw.WriteColumnData(rec.Column(i)); err != nil {
 			return err
@@ -442,17 +441,14 @@ func (fw *FileWriter) writeRecordBatchColumns(rec arrow.RecordBatch) error {
 }
 
 func (fw *FileWriter) writeColumnsParallel(rec arrow.RecordBatch, workers int) error {
-	acws := make([]arrowColumnWriter, 0, rec.NumCols())
-	for _, col := range rec.Columns() {
-		chunked := arrow.NewChunked(col.DataType(), []arrow.Array{col})
-		defer chunked.Release()
-		acw, err := newArrowColumnWriter(chunked, 0, int64(col.Len()), fw.manifest, fw.rgw, fw.colIdx)
+	columns := newChunkedRecordColumns(rec)
+	defer releaseChunkedRecordColumns(columns)
+	acws := make([]arrowColumnWriter, 0, len(columns))
+	for _, col := range columns {
+		acw, err := newArrowColumnWriter(col, 0, int64(col.Len()), fw.manifest, fw.rgw, fw.colIdx)
 		if err != nil {
-			// Write releases a writer's builders, so release the unwritten ones here.
-			for _, built := range acws {
-				for _, bldr := range built.builders {
-					bldr.Release()
-				}
+			for i := range acws {
+				acws[i].release()
 			}
 			return err
 		}
@@ -460,17 +456,25 @@ func (fw *FileWriter) writeColumnsParallel(rec arrow.RecordBatch, workers int) e
 		fw.colIdx += acw.leafCount
 	}
 
-	var g errgroup.Group
-	g.SetLimit(workers)
-	for i := range acws {
+	var (
+		g    errgroup.Group
+		next atomic.Int64
+	)
+	for range workers {
 		g.Go(func() (err error) {
 			defer func() {
 				if pErr := recover(); pErr != nil {
 					err = utils.FormatRecoveredError("panic while writing", pErr)
 				}
 			}()
-			// Each goroutine needs its own scratch buffers.
-			return acws[i].Write(NewArrowWriteContext(fw.ctx, &fw.arrowProps))
+			// Each worker needs its own scratch buffers.
+			ctx := NewArrowWriteContext(fw.ctx, &fw.arrowProps)
+			for i := next.Add(1) - 1; i < int64(len(acws)); i = next.Add(1) - 1 {
+				if err := acws[i].Write(ctx); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 	}
 	return g.Wait()

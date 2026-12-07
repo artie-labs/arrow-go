@@ -276,6 +276,13 @@ func newArrowColumnWriter(data *arrow.Chunked, offset, size int64, manifest *Sch
 	return arrowColumnWriter{builders: builders, leafCount: leafCount, rgw: rgw, colIdx: leafColIdx}, nil
 }
 
+// release frees the level builders of a writer whose Write was never called.
+func (acw *arrowColumnWriter) release() {
+	for _, bldr := range acw.builders {
+		bldr.Release()
+	}
+}
+
 func (acw *arrowColumnWriter) Write(ctx context.Context) error {
 	arrCtx := arrowCtxFromContext(ctx)
 	for _, bldr := range acw.builders {
