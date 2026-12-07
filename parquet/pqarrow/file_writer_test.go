@@ -520,6 +520,8 @@ func TestWriteBufferedParallelMatchesSerial(t *testing.T) {
 		props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd), parquet.WithDictionaryDefault(true))
 		w, err := pqarrow.NewFileWriter(schema, &buf, props, pqarrow.DefaultWriterProps())
 		require.NoError(t, err)
+		// Two calls fill the same row group.
+		require.NoError(t, w.WriteBuffered(rec))
 		require.NoError(t, w.WriteBuffered(rec))
 		require.NoError(t, w.Close())
 		return buf.Bytes()

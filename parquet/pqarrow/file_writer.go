@@ -308,6 +308,10 @@ func (fw *FileWriter) NumRows() int {
 //
 // More memory is utilized compared to Write as the whole row group data is kept in memory before it's written
 // since Parquet files must have an entire column written before writing the next column.
+//
+// When the record fits in the current row group, its columns are encoded and
+// compressed concurrently, up to GOMAXPROCS at a time. The allocator from
+// WithAllocator must be safe for concurrent use.
 func (fw *FileWriter) WriteBuffered(rec arrow.RecordBatch) error {
 	if fw.closed {
 		return fmt.Errorf("WriteBuffered called on already closed FileWriter")
@@ -438,22 +442,33 @@ func (fw *FileWriter) writeRecordBatchColumns(rec arrow.RecordBatch) error {
 }
 
 func (fw *FileWriter) writeColumnsParallel(rec arrow.RecordBatch, workers int) error {
-	acws := make([]arrowColumnWriter, rec.NumCols())
-	for i, col := range rec.Columns() {
+	acws := make([]arrowColumnWriter, 0, rec.NumCols())
+	for _, col := range rec.Columns() {
 		chunked := arrow.NewChunked(col.DataType(), []arrow.Array{col})
 		defer chunked.Release()
 		acw, err := newArrowColumnWriter(chunked, 0, int64(col.Len()), fw.manifest, fw.rgw, fw.colIdx)
 		if err != nil {
+			// Write releases a writer's builders, so release the unwritten ones here.
+			for _, built := range acws {
+				for _, bldr := range built.builders {
+					bldr.Release()
+				}
+			}
 			return err
 		}
-		acws[i] = acw
+		acws = append(acws, acw)
 		fw.colIdx += acw.leafCount
 	}
 
 	var g errgroup.Group
 	g.SetLimit(workers)
 	for i := range acws {
-		g.Go(func() error {
+		g.Go(func() (err error) {
+			defer func() {
+				if pErr := recover(); pErr != nil {
+					err = utils.FormatRecoveredError("panic while writing", pErr)
+				}
+			}()
 			// Each goroutine needs its own scratch buffers.
 			return acws[i].Write(NewArrowWriteContext(fw.ctx, &fw.arrowProps))
 		})
