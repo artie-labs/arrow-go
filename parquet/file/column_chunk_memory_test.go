@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -145,6 +146,31 @@ func TestGetStreamWithoutAllocator(t *testing.T) {
 	got, err := io.ReadAll(s)
 	require.NoError(t, err)
 	require.Equal(t, "bcd", string(got))
+}
+
+func TestGetStreamRejectsBadSize(t *testing.T) {
+	sizes := []int64{-1}
+	if math.MaxInt == math.MaxInt32 {
+		sizes = append(sizes, 1<<32+1) // would wrap to one byte
+	}
+	for _, size := range sizes {
+		_, err := (&parquet.ReaderProperties{}).GetStream(bytes.NewReader([]byte("abc")), 0, size)
+		require.ErrorContains(t, err, "cannot read a section")
+	}
+}
+
+// Page readers decompress from Next when a stream has it, so it must return the column chunk's own memory.
+func TestGetStreamNextDoesNotCopy(t *testing.T) {
+	s, err := (&parquet.ReaderProperties{}).GetStream(bytes.NewReader([]byte("abcdef")), 0, 6)
+	require.NoError(t, err)
+	peeked, err := s.Peek(3)
+	require.NoError(t, err)
+	next, err := s.(interface{ Next(int) ([]byte, error) }).Next(3)
+	require.NoError(t, err)
+	require.Same(t, &peeked[0], &next[0])
+	rest, err := io.ReadAll(s)
+	require.NoError(t, err)
+	require.Equal(t, "def", string(rest))
 }
 
 // valueReader has a dynamic type that can't be compared with ==.

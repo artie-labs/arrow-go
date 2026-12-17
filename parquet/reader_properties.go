@@ -136,6 +136,9 @@ func (r *ReaderProperties) GetStream(source io.ReaderAt, start, nbytes int64) (B
 		return utils.NewBufferedReader(io.NewSectionReader(source, start, nbytes), int(min(r.BufferSize, nbytes))), nil
 	}
 
+	if nbytes < 0 || nbytes > math.MaxInt {
+		return nil, fmt.Errorf("parquet: cannot read a section of %d bytes into memory", nbytes)
+	}
 	mem := r.alloc
 	if mem == nil { // the zero value of ReaderProperties
 		mem = memory.DefaultAllocator
