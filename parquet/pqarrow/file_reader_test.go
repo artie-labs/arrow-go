@@ -736,10 +736,13 @@ func TestFileReaderColumnChunkBoundsErrors(t *testing.T) {
 	require.NoError(t, writer.Write(record))
 	require.NoError(t, writer.Close())
 
-	fileReader, err := file.NewParquetReader(bytes.NewReader(output.Bytes()))
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	fileReader, err := file.NewParquetReader(bytes.NewReader(output.Bytes()), file.WithReadProps(parquet.NewReaderProperties(mem)))
 	require.NoError(t, err)
 
-	arrowReader, err := pqarrow.NewFileReader(fileReader, pqarrow.ArrowReadProperties{BatchSize: 1024}, memory.DefaultAllocator)
+	arrowReader, err := pqarrow.NewFileReader(fileReader, pqarrow.ArrowReadProperties{BatchSize: 1024}, mem)
 	require.NoError(t, err)
 
 	// assert that errors are returned for indexes outside the bounds of the logical fields (instead of the physical columns)
@@ -748,8 +751,11 @@ func TestFileReaderColumnChunkBoundsErrors(t *testing.T) {
 	for rowGroupIndex := 0; rowGroupIndex < fileReader.NumRowGroups(); rowGroupIndex += 1 {
 		rowGroupReader := arrowReader.RowGroup(rowGroupIndex)
 		for fieldNum := 0; fieldNum < schema.NumFields(); fieldNum += 1 {
-			_, err := rowGroupReader.Column(fieldNum).Read(ctx)
-			assert.NoError(t, err, "reading field num: %d", fieldNum)
+			data, err := rowGroupReader.Column(fieldNum).Read(ctx)
+			require.NoError(t, err, "reading field num: %d", fieldNum)
+			require.Len(t, data.Chunks(), 1)
+			assert.Truef(t, array.Equal(record.Column(fieldNum), data.Chunk(0)), "field %d: got %s", fieldNum, data.Chunk(0))
+			data.Release()
 		}
 
 		_, subZeroErr := rowGroupReader.Column(-1).Read(ctx)
