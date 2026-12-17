@@ -27,7 +27,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
-	"github.com/apache/arrow-go/v18/parquet/internal/encoding"
 	"github.com/apache/arrow-go/v18/parquet/internal/encryption"
 	format "github.com/apache/arrow-go/v18/parquet/internal/gen-go/parquet"
 	"github.com/apache/arrow-go/v18/parquet/internal/thrift"
@@ -442,9 +441,73 @@ func (pw *serializedPageWriter) FinishPageIndexes(finalPos int64) {
 	}
 }
 
+const (
+	minChunkBlock = 4 << 10
+	maxChunkBlock = 1 << 20
+)
+
+// chunkSink holds an encoded column chunk in a list of blocks. One buffer that
+// doubles as it grows would copy the chunk again at every step.
+type chunkSink struct {
+	mem    memory.Allocator
+	blocks [][]byte // all full except the last
+	used   int      // bytes used in the last block
+	pos    int64
+}
+
+func (s *chunkSink) Tell() int64 { return s.pos }
+
+func (s *chunkSink) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		if len(s.blocks) == 0 || s.used == len(s.blocks[len(s.blocks)-1]) {
+			// Match what is already held, so a small column chunk stays small.
+			size := min(max(int64(len(p)), s.pos, minChunkBlock), maxChunkBlock)
+			s.blocks = append(s.blocks, s.mem.Allocate(int(size)))
+			s.used = 0
+		}
+		c := copy(s.blocks[len(s.blocks)-1][s.used:], p)
+		s.used += c
+		s.pos += int64(c)
+		p = p[c:]
+	}
+	return n, nil
+}
+
+// flushTo writes the chunk to w, freeing each block once it is written. It
+// empties the sink even when w fails.
+func (s *chunkSink) flushTo(w io.Writer) error {
+	defer s.Release()
+	for len(s.blocks) > 0 {
+		data := s.blocks[0]
+		if len(s.blocks) == 1 {
+			data = data[:s.used]
+		}
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n != len(data) {
+			return io.ErrShortWrite
+		}
+		s.mem.Free(s.blocks[0])
+		s.blocks[0] = nil
+		s.blocks = s.blocks[1:]
+	}
+	return nil
+}
+
+// Release frees every block and empties the sink, which can be used again.
+func (s *chunkSink) Release() {
+	for _, b := range s.blocks {
+		s.mem.Free(b)
+	}
+	s.blocks, s.used, s.pos = nil, 0, 0
+}
+
 type bufferedPageWriter struct {
 	finalSink          utils.WriterTell
-	inMemSink          *encoding.BufferWriter
+	inMemSink          *chunkSink
 	metadata           *metadata.ColumnChunkMetaDataBuilder
 	pager              *serializedPageWriter
 	hasDictionaryPages bool
@@ -455,7 +518,7 @@ func newBufferedPageWriter(sink utils.WriterTell, codec compress.Compression, co
 		finalSink:          sink,
 		metadata:           metadata,
 		hasDictionaryPages: false,
-		inMemSink:          encoding.NewBufferWriter(0, mem),
+		inMemSink:          &chunkSink{mem: mem},
 	}
 	pager, err := createSerializedPageWriter(wr.inMemSink, codec, compressionLevel, metadata, rgOrdinal, columnOrdinal, mem, metaEncryptor, dataEncryptor)
 	if err != nil {
@@ -473,7 +536,7 @@ func (bw *bufferedPageWriter) Reset(sink utils.WriterTell, codec compress.Compre
 	bw.finalSink = sink
 	bw.metadata = metadata
 	bw.hasDictionaryPages = false
-	bw.inMemSink.Reset(0)
+	bw.inMemSink.Release()
 
 	return bw.pager.Reset(bw.inMemSink, codec, compressionLevel, metadata, rgOrdinal, columnOrdinal, metaEncryptor, dataEncryptor)
 }
@@ -515,17 +578,7 @@ func (bw *bufferedPageWriter) Close(hasDict, fallback bool) error {
 		return err
 	}
 
-	buf := bw.inMemSink.Finish()
-	defer buf.Release()
-	data := buf.Bytes()
-	n, err := bw.finalSink.Write(data)
-	if err != nil {
-		return err
-	}
-	if n != len(data) {
-		return io.ErrShortWrite
-	}
-	return nil
+	return bw.inMemSink.flushTo(bw.finalSink)
 }
 
 func (bw *bufferedPageWriter) release() {
