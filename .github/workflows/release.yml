@@ -29,6 +29,8 @@ env:
 jobs:
   publish:
     name: Publish
+    # Forks' own v* tags (e.g. v18.9.0-artie.N) must not publish an Apache release.
+    if: github.repository == 'apache/arrow-go'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
