@@ -62,6 +62,8 @@ func (r *RowGroupReader) ByteSize() int64 { return r.rgMetadata.TotalByteSize() 
 // Column returns a column reader for the requested (0-indexed) column
 //
 // panics if passed a column not in the range [0, NumColumns)
+//
+// The caller must close the reader: it holds the column chunk in memory from the reader's allocator.
 func (r *RowGroupReader) Column(i int) (ColumnChunkReader, error) {
 	if i >= r.NumColumns() || i < 0 {
 		return nil, fmt.Errorf("parquet: trying to read column index %d but row group metadata only has %d columns", i, r.rgMetadata.NumColumns())
@@ -81,6 +83,9 @@ func (r *RowGroupReader) Column(i int) (ColumnChunkReader, error) {
 	}), nil
 }
 
+// GetColumnPageReader returns a page reader for the requested (0-indexed) column
+//
+// The caller must close the reader: it holds the column chunk in memory from the reader's allocator.
 func (r *RowGroupReader) GetColumnPageReader(i int) (_ PageReader, err error) {
 	col, err := r.rgMetadata.ColumnChunk(i)
 	if err != nil {
