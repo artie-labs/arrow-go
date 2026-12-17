@@ -1,0 +1,68 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package file_test
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/schema"
+	"github.com/stretchr/testify/require"
+)
+
+// poisonAllocator overwrites memory when it is freed, as a reusing allocator
+// eventually does, so a value that still points into it changes.
+type poisonAllocator struct{ memory.Allocator }
+
+func (a poisonAllocator) Free(b []byte) {
+	for i := range b {
+		b[i] = 0xAB
+	}
+	a.Allocator.Free(b)
+}
+
+func TestColumnChunkMemoryIsFreedOnClose(t *testing.T) {
+	sc := schema.MustGroup(schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{
+		schema.NewByteArrayNode("s", parquet.Repetitions.Required, -1),
+	}, -1))
+	var out bytes.Buffer
+	w := file.NewParquetWriter(&out, sc)
+	col, err := w.AppendRowGroup().NextColumn()
+	require.NoError(t, err)
+	_, err = col.(*file.ByteArrayColumnChunkWriter).WriteBatch([]parquet.ByteArray{[]byte("aaa"), []byte("zzz")}, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, col.Close())
+	require.NoError(t, w.Close())
+
+	checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer checked.AssertSize(t, 0)
+	r, err := file.NewParquetReader(bytes.NewReader(out.Bytes()),
+		file.WithReadProps(parquet.NewReaderProperties(poisonAllocator{checked})))
+	require.NoError(t, err)
+	defer r.Close()
+
+	pages, err := r.RowGroup(0).GetColumnPageReader(0)
+	require.NoError(t, err)
+	require.True(t, pages.Next())
+	stats := pages.Page().(file.DataPage).Statistics()
+	require.NoError(t, pages.Close())
+	require.Equal(t, "aaa", string(stats.Min), "page statistics must not point into the column chunk")
+	require.Equal(t, "zzz", string(stats.Max))
+}

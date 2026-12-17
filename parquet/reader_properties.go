@@ -129,14 +129,31 @@ func (r *ReaderProperties) GetStream(source io.ReaderAt, start, nbytes int64) (B
 		return utils.NewBufferedReader(io.NewSectionReader(source, start, nbytes), int(min(r.BufferSize, nbytes))), nil
 	}
 
-	data := make([]byte, nbytes)
+	data := r.alloc.Allocate(int(nbytes))
 	n, err := source.ReadAt(data, start)
 	if err != nil {
+		r.alloc.Free(data)
 		return nil, fmt.Errorf("parquet: tried reading from file, but got error: %w", err)
 	}
 	if n != int(nbytes) {
+		r.alloc.Free(data)
 		return nil, fmt.Errorf("parquet: tried reading %d bytes starting at position %d from file but only got %d", nbytes, start, n)
 	}
 
-	return utils.NewByteReader(data), nil
+	return &ownedStream{BufferedReader: utils.NewByteReader(data), mem: r.alloc, data: data}, nil
+}
+
+// ownedStream reads a section held in memory from the reader's allocator.
+type ownedStream struct {
+	BufferedReader
+	mem  memory.Allocator
+	data []byte
+}
+
+// Release frees the section. Nothing may be read from the stream afterwards.
+func (s *ownedStream) Release() {
+	if s.data != nil {
+		s.mem.Free(s.data)
+		s.data, s.BufferedReader = nil, nil
+	}
 }
