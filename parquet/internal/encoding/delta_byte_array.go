@@ -165,7 +165,7 @@ func (enc *DeltaByteArrayEncoder) FlushValues() (Buffer, error) {
 	}
 	defer suffixBuf.Release()
 
-	ret := bufferPool.Get().(*memory.Buffer)
+	ret := getBuffer(prefixBuf.Len() + suffixBuf.Len())
 	ret.ResizeNoShrink(prefixBuf.Len() + suffixBuf.Len())
 	copy(ret.Bytes(), prefixBuf.Bytes())
 	copy(ret.Bytes()[prefixBuf.Len():], suffixBuf.Bytes())

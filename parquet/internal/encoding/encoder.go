@@ -79,10 +79,7 @@ func newEncoderBase(e format.Encoding, descr *schema.Column, mem memory.Allocato
 }
 
 func (e *encoder) Release() {
-	poolbuf := e.sink.buf
-	memory.Set(poolbuf.Buf(), 0)
-	poolbuf.ResizeNoShrink(0)
-	bufferPool.Put(poolbuf)
+	putBuffer(e.sink.buf)
 	e.sink = nil
 }
 
@@ -344,8 +341,7 @@ func (d *dictEncoder) addIndex(idx int) {
 // FlushValues dumps all the currently buffered indexes that would become the data page to a buffer and
 // returns it or returns nil and any error encountered.
 func (d *dictEncoder) FlushValues() (Buffer, error) {
-	buf := bufferPool.Get().(*memory.Buffer)
-	buf.Reserve(int(d.EstimatedDataEncodedSize()))
+	buf := getBuffer(int(d.EstimatedDataEncodedSize()))
 	size, err := d.WriteIndices(buf.Buf())
 	if err != nil {
 		poolBuffer{buf}.Release()

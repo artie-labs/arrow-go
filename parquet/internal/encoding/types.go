@@ -19,6 +19,7 @@ package encoding
 import (
 	"errors"
 	"io"
+	"math/bits"
 	"sync"
 	"unsafe"
 
@@ -144,10 +145,32 @@ type DictEncoder interface {
 	ObservedRawSize() int64
 }
 
-var bufferPool = sync.Pool{
-	New: func() interface{} {
-		return memory.NewResizableBuffer(memory.DefaultAllocator)
-	},
+const minPooledBuffer = 256
+
+// bufferPool holds zeroed buffers grouped by size: class c has capacities of at
+// least 1<<c bytes. In one pool for all sizes, pages kept drawing small buffers
+// and growing them, and levels kept drawing page-sized ones.
+var bufferPool [64]sync.Pool
+
+// getBuffer returns an empty, zeroed buffer with room for at least size bytes.
+func getBuffer(size int) *memory.Buffer {
+	c := bits.Len(uint(max(size, minPooledBuffer) - 1))
+	if buf, ok := bufferPool[c].Get().(*memory.Buffer); ok {
+		return buf
+	}
+	buf := memory.NewResizableBuffer(memory.DefaultAllocator)
+	buf.Reserve(1 << c)
+	return buf
+}
+
+// putBuffer zeroes buf and returns it to the pool.
+func putBuffer(buf *memory.Buffer) {
+	if buf.Cap() < minPooledBuffer {
+		return
+	}
+	memory.Set(buf.Buf(), 0)
+	buf.ResizeNoShrink(0)
+	bufferPool[bits.Len(uint(buf.Cap()))-1].Put(buf)
 }
 
 // Buffer is an interface used as a general interface for handling buffers
@@ -177,9 +200,7 @@ func (p poolBuffer) Buf() []byte { return p.buf.Buf() }
 
 func (p poolBuffer) Release() {
 	if p.buf.Mutable() {
-		memory.Set(p.buf.Buf(), 0)
-		p.buf.ResizeNoShrink(0)
-		bufferPool.Put(p.buf)
+		putBuffer(p.buf)
 		return
 	}
 
@@ -216,23 +237,25 @@ func (b *PooledBufferWriter) SetOffset(offset int) {
 // will not require another allocation.
 func (b *PooledBufferWriter) Reserve(nbytes int) {
 	if b.buf == nil {
-		b.buf = bufferPool.Get().(*memory.Buffer)
+		b.buf = getBuffer(b.pos + nbytes)
+		return
+	}
+	if b.pos+nbytes <= b.buf.Cap() {
+		return
 	}
 
-	newCap := utils.Max(b.buf.Cap(), 256)
-	for newCap < b.pos+nbytes {
-		newCap = bitutil.NextPowerOf2(b.pos + nbytes)
-	}
-	b.buf.Reserve(newCap)
+	grown := getBuffer(b.pos + nbytes)
+	copy(grown.Buf(), b.buf.Buf())
+	grown.ResizeNoShrink(b.buf.Len())
+	putBuffer(b.buf)
+	b.buf = grown
 }
 
 // Reset will release any current memory and initialize it with the new
 // allocated bytes.
 func (b *PooledBufferWriter) Reset(initial int) {
 	if b.buf != nil {
-		memory.Set(b.buf.Buf(), 0)
-		b.buf.ResizeNoShrink(0)
-		bufferPool.Put(b.buf)
+		putBuffer(b.buf)
 		b.buf = nil
 	}
 
