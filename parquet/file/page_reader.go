@@ -606,19 +606,24 @@ func (p *serializedPageReader) Page() Page {
 	return p.curPage
 }
 
-func (p *serializedPageReader) decompress(rd io.Reader, lenCompressed int, buf []byte) ([]byte, error) {
-	p.decompressBuffer.ResizeNoShrink(lenCompressed)
+// readCompressed returns the next n bytes of rd. They are valid until the next
+// call or until the page reader is closed.
+func (p *serializedPageReader) readCompressed(rd io.Reader, n int) ([]byte, error) {
+	if s, ok := rd.(interface{ Next(int) ([]byte, error) }); ok {
+		return s.Next(n)
+	}
+	p.decompressBuffer.ResizeNoShrink(n)
+	data := p.decompressBuffer.Bytes()[:n]
+	_, err := io.ReadFull(rd, data)
+	return data, err
+}
 
-	// Read directly into the memory.Buffer's backing slice
-	n, err := io.ReadFull(rd, p.decompressBuffer.Bytes()[:lenCompressed])
+func (p *serializedPageReader) decompress(rd io.Reader, lenCompressed int, buf []byte) ([]byte, error) {
+	data, err := p.readCompressed(rd, lenCompressed)
 	if err != nil {
 		return nil, err
 	}
-	if n != lenCompressed {
-		return nil, fmt.Errorf("parquet: expected to read %d compressed bytes, got %d", lenCompressed, n)
-	}
 
-	data := p.decompressBuffer.Bytes()[:lenCompressed]
 	if p.cryptoCtx.DataDecryptor != nil {
 		data, err = p.cryptoCtx.DataDecryptor.Decrypt(data)
 		if err != nil {

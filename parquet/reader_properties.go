@@ -17,6 +17,7 @@
 package parquet
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
@@ -148,6 +149,20 @@ type ownedStream struct {
 	BufferedReader
 	mem  memory.Allocator
 	data []byte
+}
+
+// Next returns the next n bytes without copying them, and moves past them. The
+// bytes are valid until Release.
+func (s *ownedStream) Next(n int) ([]byte, error) {
+	view, err := s.Peek(n)
+	if err != nil {
+		if errors.Is(err, io.EOF) && len(view) > 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	_, err = s.Discard(n)
+	return view, err
 }
 
 // Release frees the section. Nothing may be read from the stream afterwards.
