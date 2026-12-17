@@ -451,14 +451,14 @@ func (p *serializedPageReader) Close() error {
 		p.dictPageBuffer.Release()
 		p.dataPageBuffer.Release()
 	}
-	p.releaseStream()
+	releaseStream(p.r)
 	return nil
 }
 
 // releaseStream frees the column chunk when [parquet.ReaderProperties.GetStream]
 // read it into memory.
-func (p *serializedPageReader) releaseStream() {
-	if s, ok := p.r.(interface{ Release() }); ok {
+func releaseStream(r parquet.BufferedReader) {
+	if s, ok := r.(interface{ Release() }); ok {
 		s.Release()
 	}
 }
@@ -540,7 +540,7 @@ func (p *serializedPageReader) Reset(r parquet.BufferedReader, nrows int64, comp
 	p.rowsSeen, p.pageOrd, p.nrows = 0, 0, nrows
 	p.curPageHdr, p.curPage, p.err = nil, nil, nil
 	if p.r != r {
-		p.releaseStream()
+		releaseStream(p.r)
 	}
 	p.r = r
 	p.columnCanStream = false

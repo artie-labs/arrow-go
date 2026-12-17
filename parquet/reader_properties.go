@@ -124,24 +124,33 @@ func (r *ReaderProperties) GetMaxUncompressedPageSize() int64 {
 // GetStream returns a section of the underlying reader based on whether or not BufferedStream is enabled.
 //
 // If BufferedStreamEnabled is true, it creates an io.SectionReader, otherwise it will read the entire section
-// into a buffer in memory and return a bytes.NewReader for that buffer.
+// into memory from the allocator. That reader has a Release method, which frees the memory. Closing a page reader
+// calls it. Other callers must do so themselves when the allocator's memory is not garbage collected:
+//
+//	if s, ok := stream.(interface{ Release() }); ok {
+//		defer s.Release()
+//	}
 func (r *ReaderProperties) GetStream(source io.ReaderAt, start, nbytes int64) (BufferedReader, error) {
 	if r.BufferedStreamEnabled {
 		return utils.NewBufferedReader(io.NewSectionReader(source, start, nbytes), int(min(r.BufferSize, nbytes))), nil
 	}
 
-	data := r.alloc.Allocate(int(nbytes))
+	mem := r.alloc
+	if mem == nil { // the zero value of ReaderProperties
+		mem = memory.DefaultAllocator
+	}
+	data := mem.Allocate(int(nbytes))
 	n, err := source.ReadAt(data, start)
 	if err != nil {
-		r.alloc.Free(data)
+		mem.Free(data)
 		return nil, fmt.Errorf("parquet: tried reading from file, but got error: %w", err)
 	}
 	if n != int(nbytes) {
-		r.alloc.Free(data)
+		mem.Free(data)
 		return nil, fmt.Errorf("parquet: tried reading %d bytes starting at position %d from file but only got %d", nbytes, start, n)
 	}
 
-	return &ownedStream{BufferedReader: utils.NewByteReader(data), mem: r.alloc, data: data}, nil
+	return &ownedStream{BufferedReader: utils.NewByteReader(data), mem: mem, data: data}, nil
 }
 
 // ownedStream reads a section held in memory from the reader's allocator.

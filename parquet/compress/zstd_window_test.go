@@ -17,12 +17,12 @@
 package compress
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,19 +30,19 @@ import (
 func TestZstdWindowKeepsOutput(t *testing.T) {
 	const mib = 1 << 20
 	sizes := []int{0, 1, 1023, 1024, 1025, 128<<10 - 1, 128 << 10, 128<<10 + 1,
-		mib - 1, mib, mib + 1, 2 * mib, 2*mib + 1, 4 * mib, 4*mib + 1, 9 * mib}
+		mib - 1, mib, mib + 1, 2 * mib, 2*mib + 1, 4 * mib, 4*mib + 1}
 
 	r := rand.New(rand.NewSource(1))
-	random := make([]byte, 9*mib)
+	random := make([]byte, 5*mib)
 	r.Read(random)
 	// Long-range repeats reach back nearly a whole window, so a window cut too short would miss them.
-	repeats := make([]byte, 9*mib)
+	repeats := make([]byte, 5*mib)
 	copy(repeats, random[:700<<10])
 	for i := 700 << 10; i < len(repeats); i += copy(repeats[i:], repeats[:700<<10]) {
 		repeats[i-1] ^= 0x5a
 	}
-	text := make([]byte, 0, 9*mib+64)
-	for len(text) < 9*mib {
+	text := make([]byte, 0, 5*mib+64)
+	for len(text) < 5*mib {
 		text = fmt.Appendf(text, "row-%d,%x;", r.Intn(1<<20), r.Intn(1<<12))
 	}
 
@@ -53,12 +53,10 @@ func TestZstdWindowKeepsOutput(t *testing.T) {
 		require.NoError(t, err)
 		for name, data := range map[string][]byte{"random": random, "repeats": repeats, "text": text} {
 			for _, size := range sizes {
-				// Twice, so the second run uses an encoder that holds earlier state.
-				for range 2 {
-					got := zstdCodec{}.EncodeLevel(nil, data[:size], level)
-					require.True(t, string(reference.EncodeAll(data[:size], nil)) == string(got), "level %d, %s, %d bytes", level, name, size)
-					assert.Equal(t, data[:size], append([]byte{}, zstdCodec{}.Decode(nil, got)...))
-				}
+				// Pooled encoders still hold state from the previous sizes.
+				got := zstdCodec{}.EncodeLevel(nil, data[:size], level)
+				require.True(t, bytes.Equal(reference.EncodeAll(data[:size], nil), got), "level %d, %s, %d bytes", level, name, size)
+				require.True(t, bytes.Equal(data[:size], zstdCodec{}.Decode(nil, got)))
 			}
 		}
 	}

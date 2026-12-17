@@ -81,7 +81,7 @@ func (r *RowGroupReader) Column(i int) (ColumnChunkReader, error) {
 	}), nil
 }
 
-func (r *RowGroupReader) GetColumnPageReader(i int) (PageReader, error) {
+func (r *RowGroupReader) GetColumnPageReader(i int) (_ PageReader, err error) {
 	col, err := r.rgMetadata.ColumnChunk(i)
 	if err != nil {
 		return nil, err
@@ -119,6 +119,11 @@ func (r *RowGroupReader) GetColumnPageReader(i int) (PageReader, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			releaseStream(stream)
+		}
+	}()
 
 	cryptoMetadata := col.CryptoMetadata()
 	if cryptoMetadata == nil {

@@ -18,10 +18,14 @@ package file_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/stretchr/testify/require"
@@ -65,4 +69,80 @@ func TestColumnChunkMemoryIsFreedOnClose(t *testing.T) {
 	require.NoError(t, pages.Close())
 	require.Equal(t, "aaa", string(stats.Min), "page statistics must not point into the column chunk")
 	require.Equal(t, "zzz", string(stats.Max))
+}
+
+func TestCompressedPagesFromColumnChunkMemory(t *testing.T) {
+	sc := schema.MustGroup(schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{
+		schema.NewByteArrayNode("s", parquet.Repetitions.Required, -1),
+	}, -1))
+	want := make([]parquet.ByteArray, 5000)
+	for i := range want {
+		want[i] = fmt.Appendf(nil, "value-%d", i)
+	}
+	var out bytes.Buffer
+	w := file.NewParquetWriter(&out, sc, file.WithWriterProps(parquet.NewWriterProperties(
+		parquet.WithCompression(compress.Codecs.Zstd), parquet.WithDictionaryDefault(false), parquet.WithDataPageSize(4<<10), parquet.WithBatchSize(100))))
+	col, err := w.AppendRowGroup().NextColumn()
+	require.NoError(t, err)
+	_, err = col.(*file.ByteArrayColumnChunkWriter).WriteBatch(want, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, col.Close())
+	require.NoError(t, w.Close())
+
+	checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer checked.AssertSize(t, 0)
+	r, err := file.NewParquetReader(bytes.NewReader(out.Bytes()),
+		file.WithReadProps(parquet.NewReaderProperties(poisonAllocator{checked})))
+	require.NoError(t, err)
+	defer r.Close()
+
+	pages, err := r.RowGroup(0).GetColumnPageReader(0)
+	require.NoError(t, err)
+	var got []byte
+	n := 0
+	for ; pages.Next(); n++ {
+		got = append(got, pages.Page().Data()...)
+	}
+	require.NoError(t, pages.Err())
+	require.Greater(t, n, 2)
+	require.NoError(t, pages.Close())
+
+	var plain []byte
+	for _, v := range want {
+		plain = binary.LittleEndian.AppendUint32(plain, uint32(len(v)))
+		plain = append(plain, v...)
+	}
+	require.True(t, bytes.Equal(plain, got))
+}
+
+func TestColumnChunkMemoryIsFreedOnError(t *testing.T) {
+	sc := schema.MustGroup(schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{
+		schema.NewInt32Node("i", parquet.Repetitions.Required, -1),
+	}, -1))
+	enc := parquet.NewFileEncryptionProperties("0123456789012345", parquet.WithPlaintextFooter())
+	var out bytes.Buffer
+	w := file.NewParquetWriter(&out, sc, file.WithWriterProps(parquet.NewWriterProperties(parquet.WithEncryptionProperties(enc))))
+	col, err := w.AppendRowGroup().NextColumn()
+	require.NoError(t, err)
+	_, err = col.(*file.Int32ColumnChunkWriter).WriteBatch([]int32{1, 2, 3}, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, col.Close())
+	require.NoError(t, w.Close())
+
+	checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	r, err := file.NewParquetReader(bytes.NewReader(out.Bytes()), file.WithReadProps(parquet.NewReaderProperties(checked)))
+	require.NoError(t, err)
+	defer r.Close()
+	before := checked.CurrentAlloc()
+	_, err = r.RowGroup(0).GetColumnPageReader(0)
+	require.ErrorContains(t, err, "no file decryptor")
+	checked.AssertSize(t, before)
+}
+
+func TestGetStreamWithoutAllocator(t *testing.T) {
+	s, err := (&parquet.ReaderProperties{}).GetStream(bytes.NewReader([]byte("abcdef")), 1, 3)
+	require.NoError(t, err)
+	got, err := io.ReadAll(s)
+	require.NoError(t, err)
+	require.Equal(t, "bcd", string(got))
 }
