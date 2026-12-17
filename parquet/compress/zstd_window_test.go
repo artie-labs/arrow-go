@@ -35,11 +35,12 @@ func TestZstdWindowKeepsOutput(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
 	random := make([]byte, 5*mib)
 	r.Read(random)
-	// Long-range repeats reach back nearly a whole window, so a window cut too short would miss them.
-	repeats := make([]byte, 5*mib)
-	copy(repeats, random[:700<<10])
-	for i := 700 << 10; i < len(repeats); i += copy(repeats[i:], repeats[:700<<10]) {
-		repeats[i-1] ^= 0x5a
+	// Each period is longer than the next smaller window, so a window cut too short would miss the repeats.
+	repeats := func(period int) []byte {
+		data := bytes.Clone(random)
+		for i := period; i < len(data); i += copy(data[i:], data[:period]) {
+		}
+		return data
 	}
 	text := make([]byte, 0, 5*mib+64)
 	for len(text) < 5*mib {
@@ -51,7 +52,8 @@ func TestZstdWindowKeepsOutput(t *testing.T) {
 		reference, err := zstd.NewWriter(nil, zstd.WithZeroFrames(true), zstd.WithEncoderLevel(encLevel),
 			zstd.WithEncoderConcurrency(1), zstd.WithAllLitEntropyCompression(true))
 		require.NoError(t, err)
-		for name, data := range map[string][]byte{"random": random, "repeats": repeats, "text": text} {
+		for name, data := range map[string][]byte{"random": random, "repeats 700 KiB": repeats(700 << 10),
+			"repeats 1.5 MiB": repeats(3 * mib / 2), "repeats 3 MiB": repeats(3 * mib), "text": text} {
 			for _, size := range sizes {
 				// Pooled encoders still hold state from the previous sizes.
 				got := zstdCodec{}.EncodeLevel(nil, data[:size], level)
@@ -59,5 +61,22 @@ func TestZstdWindowKeepsOutput(t *testing.T) {
 				require.True(t, bytes.Equal(data[:size], zstdCodec{}.Decode(nil, got)))
 			}
 		}
+	}
+}
+
+func TestZstdKeyFor(t *testing.T) {
+	const mib = 1 << 20
+	for _, tt := range []struct {
+		level        zstd.EncoderLevel
+		size, window int
+	}{
+		{zstd.SpeedDefault, 0, mib},
+		{zstd.SpeedDefault, mib, mib},
+		{zstd.SpeedDefault, mib + 1, 2 * mib},
+		{zstd.SpeedDefault, 4 * mib, 4 * mib},
+		{zstd.SpeedDefault, 4*mib + 1, 0},
+		{zstd.SpeedBestCompression, mib, 0},
+	} {
+		require.Equal(t, zstdEncoderKey{tt.level, tt.window}, zstdKeyFor(tt.level, tt.size), "%s, %d bytes", tt.level, tt.size)
 	}
 }

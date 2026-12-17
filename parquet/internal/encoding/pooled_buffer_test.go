@@ -33,7 +33,8 @@ func TestPooledBufferWriterGrowth(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, len(chunk), n)
 			want = append(want, chunk...)
-			require.Less(t, w.buf.Cap(), 2*len(want)+minPooledBuffer)
+			// A size class rounds up to 2x, and a pooled buffer can be almost twice its class.
+			require.Less(t, w.buf.Cap(), 4*len(want))
 		}
 		// Encoders such as BitWriter rely on the unwritten part being zero.
 		require.Equal(t, make([]byte, w.buf.Cap()-len(want)), w.buf.Buf()[len(want):])
