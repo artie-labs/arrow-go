@@ -47,6 +47,10 @@ type zstdEncoderKey struct {
 // window, 16 MiB at the default level, but input no larger than the window never reaches past its own start. Encoding
 // it with a smaller window that still covers it gives the same bytes from a fraction of the memory.
 func zstdKeyFor(level zstd.EncoderLevel, size int) zstdEncoderKey {
+	// These encoders hold 34 MiB of match tables whatever the window, so one pool per window would cost more than it saves.
+	if level == zstd.SpeedBestCompression {
+		return zstdEncoderKey{level: level}
+	}
 	// The smallest default window of any level is 4 MiB, so these windows never exceed the default.
 	for window := 1 << 20; window <= 4<<20; window <<= 1 {
 		if size <= window {
