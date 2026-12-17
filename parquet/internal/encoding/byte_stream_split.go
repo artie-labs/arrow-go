@@ -22,7 +22,6 @@ import (
 	"math"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/internal/debug"
 )
@@ -100,10 +99,7 @@ func releaseBufferToPool(pooled *PooledBufferWriter) {
 	if pooled == nil {
 		return
 	}
-	buf := pooled.buf
-	memory.Set(buf.Buf(), 0)
-	buf.ResizeNoShrink(0)
-	bufferPool.Put(buf)
+	putBuffer(pooled.buf)
 }
 
 func validateByteStreamSplitPageData(typeLen, nvals int, data []byte) (int, error) {

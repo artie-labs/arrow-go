@@ -93,7 +93,7 @@ func (enc *DeltaLengthByteArrayEncoder) FlushValues() (Buffer, error) {
 	data := enc.sink.Finish()
 	defer data.Release()
 
-	output := bufferPool.Get().(*memory.Buffer)
+	output := getBuffer(ret.Len() + data.Len())
 	output.ResizeNoShrink(ret.Len() + data.Len())
 	copy(output.Bytes(), ret.Bytes())
 	copy(output.Bytes()[ret.Len():], data.Bytes())
