@@ -17,13 +17,17 @@
 package file
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/internal/encryption"
 	"github.com/apache/arrow-go/v18/parquet/internal/utils"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
+	"github.com/apache/arrow-go/v18/parquet/schema"
 )
+
+var errRowGroupClosePanicked = errors.New("parquet: row group close panicked")
 
 // BufferedStats reports the estimated byte sizes of data currently buffered
 // in memory by open column writers that have not yet been serialized into
@@ -61,6 +65,20 @@ type BufferedStatsProvider interface {
 }
 
 var _ BufferedStatsProvider = (*rowGroupWriter)(nil)
+
+// ParallelRowGroupCloser is implemented by row group writers that can flush
+// buffered column pages concurrently before writing them sequentially to the
+// underlying sink. It supplements RowGroupWriter without changing that
+// interface.
+type ParallelRowGroupCloser interface {
+	// CloseParallel flushes buffered column pages with up to maxConcurrency
+	// concurrent workers, then writes all column chunks to the sink and
+	// finalizes row group metadata sequentially in column order. Values <= 1
+	// behave identically to Close.
+	CloseParallel(maxConcurrency int) error
+}
+
+var _ ParallelRowGroupCloser = (*rowGroupWriter)(nil)
 
 // RowGroupWriter is the base interface for writing rowgroups, the actual writer
 // will be either the SerialRowGroupWriter or the BufferedRowGroupWriter
@@ -106,6 +124,7 @@ type BufferedRowGroupWriter interface {
 type rowGroupWriter struct {
 	sink                   utils.WriterTell
 	metadata               *metadata.RowGroupMetaDataBuilder
+	schema                 *schema.Schema
 	props                  *parquet.WriterProperties
 	bytesWritten           int64
 	compressedBytesWritten int64
@@ -124,10 +143,11 @@ type rowGroupWriter struct {
 	bloomFilters map[string]metadata.BloomFilterBuilder
 }
 
-func newRowGroupWriter(sink utils.WriterTell, rgMeta *metadata.RowGroupMetaDataBuilder, ordinal int, props *parquet.WriterProperties, buffered bool, fileEncryptor encryption.FileEncryptor, pageIdxBldr *metadata.PageIndexBuilder) (*rowGroupWriter, error) {
+func newRowGroupWriter(sink utils.WriterTell, rgMeta *metadata.RowGroupMetaDataBuilder, sc *schema.Schema, ordinal int, props *parquet.WriterProperties, buffered bool, fileEncryptor encryption.FileEncryptor, pageIdxBldr *metadata.PageIndexBuilder) (*rowGroupWriter, error) {
 	ret := &rowGroupWriter{
 		sink:             sink,
 		metadata:         rgMeta,
+		schema:           sc,
 		props:            props,
 		ordinal:          ordinal,
 		buffered:         buffered,
@@ -184,6 +204,13 @@ func (rg *rowGroupWriter) NextColumn() (ColumnChunkWriter, error) {
 	}
 	if rg.columnWriters[0] != nil {
 		if err := rg.checkRowsWritten(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Check the type before requesting the next chunk, which advances metadata.
+	if next := rg.metadata.CurrentColumn() + 1; next < rg.NumColumns() {
+		if err := validateDictionarySizeFallback(rg.schema.Column(next), rg.props); err != nil {
 			return nil, err
 		}
 	}
@@ -300,19 +327,62 @@ func (rg *rowGroupWriter) EstimatedBufferedBytes() int64 {
 	return total
 }
 
+func (rg *rowGroupWriter) discard() {
+	for _, wr := range rg.columnWriters {
+		if d, ok := wr.(interface{ discard() }); ok {
+			d.discard()
+		}
+	}
+	// rg.bloomFilters is shared with FileBloomFilterBuilder; delete prevents double-release on file close.
+	for k, bf := range rg.bloomFilters {
+		if bf != nil {
+			bf.Release()
+		}
+		delete(rg.bloomFilters, k)
+	}
+}
+
 func (rg *rowGroupWriter) Close() error {
+	return rg.closeWithConcurrency(1)
+}
+
+func (rg *rowGroupWriter) CloseParallel(maxConcurrency int) error {
+	return rg.closeWithConcurrency(maxConcurrency)
+}
+
+func (rg *rowGroupWriter) closeWithConcurrency(maxConcurrency int) error {
 	if !rg.closed {
 		rg.closed = true
+		completed := false
+		defer func() {
+			if !completed {
+				if rg.closeErr == nil {
+					rg.closeErr = errRowGroupClosePanicked
+				}
+				rg.discard()
+				rg.columnWriters = nil
+			}
+		}()
+
 		if err := rg.checkRowsWritten(); err != nil {
 			rg.closeErr = err
 			// the row group is invalid, so free the column writers
 			// without flushing any of their pages to the sink
-			for _, wr := range rg.columnWriters {
-				if d, ok := wr.(interface{ discard() }); ok {
-					d.discard()
-				}
-			}
+			rg.discard()
+			rg.columnWriters = nil
+			completed = true
 			return err
+		}
+
+		if rg.buffered && maxConcurrency > 1 && len(rg.columnWriters) > 1 {
+			// Return nil from fn so all remaining columns flush and the
+			// sequential Close loop below selects rg.closeErr in column order.
+			_ = utils.RunBounded(maxConcurrency, len(rg.columnWriters), func(idx int) error {
+				if f, ok := rg.columnWriters[idx].(interface{ flushPagesForClose() error }); ok {
+					_ = f.flushPagesForClose()
+				}
+				return nil
+			})
 		}
 
 		// close every column writer so each releases its buffers,
@@ -330,6 +400,7 @@ func (rg *rowGroupWriter) Close() error {
 			}
 		}
 		if rg.closeErr != nil {
+			completed = true
 			return rg.closeErr
 		}
 
@@ -338,11 +409,25 @@ func (rg *rowGroupWriter) Close() error {
 		if err := rg.metadata.Finish(rg.bytesWritten, int16(rg.ordinal)); err != nil {
 			rg.closeErr = err
 		}
+		completed = true
 	}
 	return rg.closeErr
 }
 
-func (rg *rowGroupWriter) initColumns() error {
+func validateDictionarySizeFallback(col *schema.Column, props *parquet.WriterProperties) error {
+	if props.DictionarySizeFallbackFor(col.Path()) == parquet.Encodings.DeltaBinaryPacked &&
+		col.PhysicalType() != parquet.Types.Int32 && col.PhysicalType() != parquet.Types.Int64 {
+		return fmt.Errorf("parquet: DELTA_BINARY_PACKED dictionary fallback requires INT32 or INT64 for column %q, got %s", col.Path(), col.PhysicalType())
+	}
+	return nil
+}
+
+func (rg *rowGroupWriter) initColumns() (err error) {
+	defer func() {
+		if err != nil {
+			rg.discard()
+		}
+	}()
 	if rg.columnWriters == nil {
 		rg.columnWriters = make([]ColumnChunkWriter, 0, rg.NumColumns())
 	}

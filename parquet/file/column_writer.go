@@ -64,8 +64,8 @@ type ColumnChunkWriter interface {
 	// and then changing the encoder to use plain encoding from
 	// here on out.
 	//
-	// This is automatically called if the dictionary reaches the
-	// limit in the write properties or under specific conditions.
+	// Automatic size-limit fallback can select another encoding through
+	// [parquet.WithDictionarySizeFallbackFor].
 	//
 	// Has no effect if the column is not currently dictionary encoded.
 	FallbackToPlain()
@@ -119,6 +119,7 @@ type columnWriter struct {
 
 	pageStatistics  metadata.TypedStatistics
 	chunkStatistics metadata.TypedStatistics
+	dictStatsSeen   []uint64
 
 	// geoStatistics holds the bounding box stats for GEOMETRY
 	// columns, and is nil for all other columns. Since Geospatial
@@ -370,10 +371,12 @@ func (w *columnWriter) EstimatedBufferedBytes() int64 {
 	return w.bufferedPageBytes() + w.EstimatedBufferedStats().Total()
 }
 
-func (w *columnWriter) commitWriteAndCheckPageLimit(numLevels, numValues int64) error {
+func (w *columnWriter) commitWrite(numLevels, numValues int64) {
 	w.numBufferedValues += numLevels
 	w.numDataValues += numValues
+}
 
+func (w *columnWriter) checkPageSizeLimit() error {
 	// While dictionary encoding is active we size pages by raw input bytes
 	// instead of the RLE-indices' encoded size. Mirrors parquet-mr's
 	// FallbackValuesWriter.getBufferedSize — it keeps dict pages roughly
@@ -391,6 +394,11 @@ func (w *columnWriter) commitWriteAndCheckPageLimit(numLevels, numValues int64) 
 		return w.FlushCurrentPage()
 	}
 	return nil
+}
+
+func (w *columnWriter) commitWriteAndCheckPageLimit(numLevels, numValues int64) error {
+	w.commitWrite(numLevels, numValues)
+	return w.checkPageSizeLimit()
 }
 
 // FlushCurrentPage keeps any failure (not only page writes) so a later Close
@@ -455,9 +463,15 @@ func (w *columnWriter) flushCurrentPage() error {
 }
 
 func (w *columnWriter) buildDataPageV1(defLevelsRLESize, repLevelsRLESize, uncompressed int32, values []byte) error {
-	w.uncompressedData.Reset()
-	w.uncompressedData.Grow(int(uncompressed))
-	w.concatBuffers(defLevelsRLESize, repLevelsRLESize, values, &w.uncompressedData)
+	// values is kept alive by flushCurrentPage's defer values.Release() until
+	// after WriteDataPage returns (buffered pages copy before returning).
+	uncompressedBytes := values
+	if defLevelsRLESize != 0 || repLevelsRLESize != 0 {
+		w.uncompressedData.Reset()
+		w.uncompressedData.Grow(int(uncompressed))
+		w.concatBuffers(defLevelsRLESize, repLevelsRLESize, values, &w.uncompressedData)
+		uncompressedBytes = w.uncompressedData.Bytes()
+	}
 
 	pageStats, err := w.getPageStatistics()
 	if err != nil {
@@ -470,9 +484,9 @@ func (w *columnWriter) buildDataPageV1(defLevelsRLESize, repLevelsRLESize, uncom
 	var data []byte
 	if w.pager.HasCompressor() {
 		w.compressedTemp.Reset()
-		data = w.pager.Compress(w.compressedTemp, w.uncompressedData.Bytes())
+		data = w.pager.Compress(w.compressedTemp, uncompressedBytes)
 	} else {
-		data = w.uncompressedData.Bytes()
+		data = uncompressedBytes
 	}
 
 	firstRowIndex := int64(w.rowsWritten)
@@ -516,18 +530,28 @@ func (w *columnWriter) buildDataPageV2(defLevelsRLESize, repLevelsRLESize, uncom
 
 	// concatenate uncompressed levels and the possibly compressed values
 	bufferedPage := w.hasDict && !w.fallbackToNonDict
-	combinedSize := int(int64(defLevelsRLESize) + int64(repLevelsRLESize) + int64(len(data)))
 	var combined []byte
-	if bufferedPage {
-		var owned bytes.Buffer
-		owned.Grow(combinedSize)
-		w.concatBuffers(defLevelsRLESize, repLevelsRLESize, data, &owned)
-		combined = owned.Bytes()
+	if defLevelsRLESize == 0 && repLevelsRLESize == 0 {
+		if bufferedPage {
+			combined = bytes.Clone(data)
+		} else {
+			// values is kept alive by flushCurrentPage's defer values.Release()
+			// until after WriteDataPage returns.
+			combined = data
+		}
 	} else {
-		w.uncompressedData.Reset()
-		w.uncompressedData.Grow(combinedSize)
-		w.concatBuffers(defLevelsRLESize, repLevelsRLESize, data, &w.uncompressedData)
-		combined = w.uncompressedData.Bytes()
+		combinedSize := int(int64(defLevelsRLESize) + int64(repLevelsRLESize) + int64(len(data)))
+		if bufferedPage {
+			var owned bytes.Buffer
+			owned.Grow(combinedSize)
+			w.concatBuffers(defLevelsRLESize, repLevelsRLESize, data, &owned)
+			combined = owned.Bytes()
+		} else {
+			w.uncompressedData.Reset()
+			w.uncompressedData.Grow(combinedSize)
+			w.concatBuffers(defLevelsRLESize, repLevelsRLESize, data, &w.uncompressedData)
+			combined = w.uncompressedData.Bytes()
+		}
 	}
 
 	pageStats, err := w.getPageStatistics()
@@ -810,6 +834,7 @@ func (w *columnWriter) resetPageStatistics() {
 	if w.chunkStatistics != nil {
 		w.chunkStatistics.Merge(w.pageStatistics)
 		w.pageStatistics.Reset()
+		clear(w.dictStatsSeen)
 	}
 }
 
@@ -818,6 +843,25 @@ func (w *columnWriter) recordError(err error) error {
 		w.writeErr = err
 	}
 	return w.writeErr
+}
+
+func (w *columnWriter) flushPendingPages() error {
+	if w.hasDict && !w.fallbackToNonDict && !w.dictPageWritten {
+		if err := w.WriteDictionaryPage(); err != nil {
+			return err
+		}
+	}
+	return w.FlushBufferedDataPages()
+}
+
+func (w *columnWriter) flushPagesForClose() error {
+	if w.closed || w.writeErr != nil {
+		return w.writeErr
+	}
+	if err := w.flushPendingPages(); err != nil {
+		return w.recordError(err)
+	}
+	return nil
 }
 
 func (w *columnWriter) Close() (err error) {
@@ -833,13 +877,7 @@ func (w *columnWriter) Close() (err error) {
 			return w.writeErr
 		}
 
-		if w.hasDict && !w.fallbackToNonDict {
-			if err = w.WriteDictionaryPage(); err != nil {
-				return err
-			}
-		}
-
-		if err = w.FlushBufferedDataPages(); err != nil {
+		if err = w.flushPendingPages(); err != nil {
 			return err
 		}
 
@@ -900,6 +938,7 @@ func (w *columnWriter) release() {
 		p.Release()
 	}
 	w.pages = nil
+	w.dictStatsSeen = nil
 	if p, ok := w.pager.(interface{ release() }); ok {
 		p.release()
 	}
@@ -911,8 +950,10 @@ func (w *columnWriter) release() {
 		w.bitsBuffer = nil
 	}
 
-	w.currentEncoder.Release()
-	w.currentEncoder = nil
+	if w.currentEncoder != nil {
+		w.currentEncoder.Release()
+		w.currentEncoder = nil
+	}
 }
 
 func (w *columnWriter) doBatches(total int64, repLevels []int16, action func(offset, batch int64)) {

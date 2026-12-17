@@ -32,6 +32,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/decimal"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/internal/json"
 	"github.com/google/uuid"
 	"golang.org/x/exp/constraints"
@@ -50,8 +51,8 @@ type Builder struct {
 func NewBuilderFromMeta(m Metadata) *Builder {
 	b := new(Builder)
 
-	b.dictKeys = m.keys
-	b.dict = make(map[string]uint32)
+	b.dictKeys = slices.Clone(m.keys)
+	b.dict = make(map[string]uint32, len(m.keys))
 	for i, key := range m.keys {
 		b.dict[string(key)] = uint32(i)
 		b.totalDictSize += len(key)
@@ -264,10 +265,16 @@ func (b *Builder) append(v any, o AppendOpt) error {
 		}
 		return b.FinishArray(start, offsets)
 	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+
 		start, fields := b.Offset(), make([]FieldEntry, 0, len(v))
-		for key, item := range v {
+		for _, key := range keys {
 			fields = append(fields, b.NextField(start, key))
-			if err := b.append(item, o); err != nil {
+			if err := b.append(v[key], o); err != nil {
 				return err
 			}
 		}
@@ -295,10 +302,22 @@ func (b *Builder) append(v any, o AppendOpt) error {
 				return fmt.Errorf("unsupported map key type: %s", val.Type().Key())
 			}
 
-			start, fields := b.Offset(), make([]FieldEntry, 0, val.Len())
+			type mapEntry struct {
+				key string
+				val reflect.Value
+			}
+			entries := make([]mapEntry, 0, val.Len())
 			for k, v := range val.Seq2() {
-				fields = append(fields, b.NextField(start, k.String()))
-				if err := b.append(v.Interface(), o); err != nil {
+				entries = append(entries, mapEntry{key: k.String(), val: v})
+			}
+			slices.SortFunc(entries, func(a, b mapEntry) int {
+				return cmp.Compare(a.key, b.key)
+			})
+
+			start, fields := b.Offset(), make([]FieldEntry, 0, len(entries))
+			for _, entry := range entries {
+				fields = append(fields, b.NextField(start, entry.key))
+				if err := b.append(entry.val.Interface(), o); err != nil {
 					return err
 				}
 			}
@@ -704,11 +723,11 @@ func (b *Builder) FinishObject(start int, fields []FieldEntry) error {
 		// maintain a list of distinct keys in-place
 		for i := 1; i < sz; i++ {
 			maxID = max(maxID, fields[i].ID)
-			if fields[i].ID == fields[i-1].ID {
+			if fields[i].Key == fields[distinctPos].Key {
 				// found a duplicate key. keep the
 				// field with a greater offset
 				if fields[distinctPos].Offset < fields[i].Offset {
-					fields[distinctPos].Offset = fields[i].Offset
+					fields[distinctPos] = fields[i]
 				}
 			} else {
 				// found distinct key, add field to the list
@@ -811,15 +830,17 @@ func (b *Builder) UnsafeAppendEncoded(v []byte) error {
 // method. Otherwise, the byte slice used by the value will be invalidated upon calling
 // this method.
 //
+// Because Reset retains the allocated capacity of the buffer, dictionary map, and
+// key slice, a builder that encodes a very large variant or dictionary keeps that
+// peak memory across later Reset calls; allocate a new Builder to release it.
+//
 // For trivial cases where the builder is not reused, this method never needs to be called,
 // and the variant built by the builder gets to avoid having to copy the buffer, just referring
 // to it directly.
 func (b *Builder) Reset() {
 	b.buf.Reset()
-	b.dict = make(map[string]uint32)
-	for i := range b.dictKeys {
-		b.dictKeys[i] = nil
-	}
+	clear(b.dict)
+	clear(b.dictKeys)
 	b.dictKeys = b.dictKeys[:0]
 	b.totalDictSize = 0
 }
@@ -830,6 +851,15 @@ func (b *Builder) Reset() {
 // for the result.
 func (b *Builder) BuildWithoutMeta() []byte {
 	return b.buf.Bytes()
+}
+
+func isStrictlySortedKeys(keys [][]byte) bool {
+	for i := 1; i < len(keys); i++ {
+		if bytes.Compare(keys[i-1], keys[i]) >= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Build creates a Variant Value from the builder's current state.
@@ -864,8 +894,9 @@ func (b *Builder) Build() (Value, error) {
 	meta := make([]byte, metadataSize)
 
 	meta[0] = supportedVersion | ((offsetSize - 1) << 6)
-	if nkeys > 0 && slices.IsSortedFunc(b.dictKeys, bytes.Compare) {
-		meta[0] |= 1 << 4
+	sortedUnique := nkeys > 0 && isStrictlySortedKeys(b.dictKeys)
+	if sortedUnique {
+		meta[0] |= sortedStrMask
 	}
 	writeOffset(meta[1:], nkeys, offsetSize)
 
@@ -879,8 +910,9 @@ func (b *Builder) Build() (Value, error) {
 	return Value{
 		value: b.buf.Bytes(),
 		meta: Metadata{
-			data: meta,
-			keys: b.dictKeys,
+			data:         meta,
+			keys:         b.dictKeys,
+			sortedUnique: sortedUnique,
 		},
 	}, nil
 }
@@ -1046,6 +1078,9 @@ func (b *Builder) buildJSON(dec *json.Decoder) error {
 func (b *Builder) tryParseDecimal(input string) bool {
 	prec, scale, err := decimal.PrecScaleFromString(input)
 	if err != nil {
+		return false
+	}
+	if prec < 1 || prec > decimal128.MaxPrecision || scale < 0 || scale > prec {
 		return false
 	}
 

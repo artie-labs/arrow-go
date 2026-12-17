@@ -78,12 +78,28 @@ func ScalarUnaryNotNull[OutT, Arg0T arrow.FixedWidthType](op func(*exec.KernelCt
 
 // ScalarUnaryBoolOutput is like ScalarUnary only it is for cases of boolean
 // output. The function should take in a slice of the input type and a slice
-// of bytes to fill with the output boolean bitmap.
+// of bytes to fill with the output boolean bitmap, starting at bit 0.
 func ScalarUnaryBoolOutput[Arg0T arrow.FixedWidthType](op func(*exec.KernelCtx, []Arg0T, []byte) error) exec.ArrayKernelExec {
 	return func(ctx *exec.KernelCtx, in *exec.ExecSpan, out *exec.ExecResult) error {
 		arg0 := in.Values[0].Array
 		inData := exec.GetSpanValues[Arg0T](&arg0, 1)
-		return op(ctx, inData, out.Buffers[1].Buf)
+		outData := out.Buffers[1].Buf
+		// The output may be a slice of a larger preallocated bitmap, as when
+		// the executor writes the chunks of a chunked array into one output.
+		// op writes from bit 0, so give it the output from out.Offset when
+		// that is a byte boundary, and otherwise a scratch bitmap that is
+		// then copied to out.Offset.
+		if out.Offset%8 == 0 {
+			return op(ctx, inData, outData[out.Offset/8:])
+		}
+
+		scratch := ctx.AllocateBitmap(int64(len(inData)))
+		defer scratch.Release()
+		if err := op(ctx, inData, scratch.Bytes()); err != nil {
+			return err
+		}
+		bitutil.CopyBitmap(scratch.Bytes(), 0, len(inData), outData, int(out.Offset))
+		return nil
 	}
 }
 
@@ -156,11 +172,13 @@ func ScalarUnaryNotNullBinaryArg[OutT arrow.FixedWidthType, OffsetT int32 | int6
 
 // ScalarUnaryBoolArg is like ScalarUnary except it specifically expects a
 // function that takes a byte slice since booleans arrays are represented
-// as a bitmap.
-func ScalarUnaryBoolArg[OutT arrow.FixedWidthType](op func(*exec.KernelCtx, []byte, []OutT) error) exec.ArrayKernelExec {
+// as a bitmap. The function is also passed the bit offset of the first
+// input value in that bitmap, which is not zero when the input is sliced.
+func ScalarUnaryBoolArg[OutT arrow.FixedWidthType](op func(*exec.KernelCtx, []byte, int64, []OutT) error) exec.ArrayKernelExec {
 	return func(ctx *exec.KernelCtx, input *exec.ExecSpan, out *exec.ExecResult) error {
+		arg0 := &input.Values[0].Array
 		outData := exec.GetSpanValues[OutT](out, 1)
-		return op(ctx, input.Values[0].Array.Buffers[1].Buf, outData)
+		return op(ctx, arg0.Buffers[1].Buf, arg0.Offset, outData)
 	}
 }
 

@@ -32,7 +32,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal"
-	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/float16"
 	"github.com/apache/arrow-go/v18/arrow/internal/debug"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -545,6 +544,14 @@ func (r *Reader) initFieldConverter(bldr array.Builder) func(string) {
 		return func(str string) {
 			r.parseDecimal128(bldr, str, dt.Precision, dt.Scale)
 		}
+	case *arrow.Decimal32Type:
+		return func(str string) {
+			r.parseDecimal32(bldr, str, dt.Precision, dt.Scale)
+		}
+	case *arrow.Decimal64Type:
+		return func(str string) {
+			r.parseDecimal64(bldr, str, dt.Precision, dt.Scale)
+		}
 	case *arrow.Decimal256Type:
 		return func(str string) {
 			r.parseDecimal256(bldr, str, dt.Precision, dt.Scale)
@@ -851,13 +858,43 @@ func (r *Reader) parseDecimal128(field array.Builder, str string, prec, scale in
 		return
 	}
 
-	val, err := decimal128.FromString(str, prec, scale)
+	val, err := decimal.Decimal128FromString(str, prec, scale)
 	if err != nil {
 		r.setParseError(err)
 		field.AppendNull()
 		return
 	}
 	field.(*array.Decimal128Builder).Append(val)
+}
+
+func (r *Reader) parseDecimal32(field array.Builder, str string, prec, scale int32) {
+	if r.isNull(str) {
+		field.AppendNull()
+		return
+	}
+
+	val, err := decimal.Decimal32FromString(str, prec, scale)
+	if err != nil {
+		r.setParseError(err)
+		field.AppendNull()
+		return
+	}
+	field.(*array.Decimal32Builder).Append(val)
+}
+
+func (r *Reader) parseDecimal64(field array.Builder, str string, prec, scale int32) {
+	if r.isNull(str) {
+		field.AppendNull()
+		return
+	}
+
+	val, err := decimal.Decimal64FromString(str, prec, scale)
+	if err != nil {
+		r.setParseError(err)
+		field.AppendNull()
+		return
+	}
+	field.(*array.Decimal64Builder).Append(val)
 }
 
 func (r *Reader) parseDecimal256(field array.Builder, str string, prec, scale int32) {

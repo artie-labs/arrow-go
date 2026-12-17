@@ -24,7 +24,6 @@ import (
 	"math/bits"
 	"strings"
 
-	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/internal/debug"
 	"github.com/apache/arrow-go/v18/arrow/internal/decimalstr"
 )
@@ -58,9 +57,9 @@ func (n Decimal256) Array() [4]uint64 { return n.arr }
 func (n Decimal256) LowBits() uint64 { return n.arr[0] }
 
 // Like Decimal256FromI64, this stays a single composite literal.
-func Decimal256FromDecimal128(n decimal128.Num) Decimal256 {
-	top := uint64(n.HighBits() >> 63)
-	return Decimal256{[4]uint64{n.LowBits(), uint64(n.HighBits()), top, top}}
+func Decimal256FromDecimal128(n Decimal128) Decimal256 {
+	top := uint64(n.hi >> 63)
+	return Decimal256{[4]uint64{n.lo, uint64(n.hi), top, top}}
 }
 
 func Decimal256FromU64(v uint64) Decimal256 {
@@ -214,10 +213,15 @@ func fromFloatLiteral256(v string, prec, scale int32) (n Decimal256, err error) 
 }
 
 func Decimal256FromFloat32(v float32, prec, scale int32) (Decimal256, error) {
-	debug.Assert(prec > 0 && prec <= 76, "invalid precision for converting to decimal256")
-
-	if math.IsInf(float64(v), 0) {
-		return Decimal256{}, fmt.Errorf("cannot convert %f to decimal256", v)
+	if prec <= 0 || prec > maxPrecision256 {
+		return Decimal256{}, fmt.Errorf("invalid precision %d for converting float to decimal256", prec)
+	}
+	f64 := float64(v)
+	if math.IsNaN(f64) || math.IsInf(f64, 0) {
+		return Decimal256{}, fmt.Errorf("cannot convert %f to decimal256", f64)
+	}
+	if v == 0 {
+		return Decimal256{}, nil
 	}
 
 	if v < 0 {
@@ -231,10 +235,14 @@ func Decimal256FromFloat32(v float32, prec, scale int32) (Decimal256, error) {
 }
 
 func Decimal256FromFloat(v float64, prec, scale int32) (Decimal256, error) {
-	debug.Assert(prec > 0 && prec <= 76, "invalid precision for converting to decimal256")
-
-	if math.IsInf(v, 0) {
+	if prec <= 0 || prec > maxPrecision256 {
+		return Decimal256{}, fmt.Errorf("invalid precision %d for converting float to decimal256", prec)
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return Decimal256{}, fmt.Errorf("cannot convert %f to decimal256", v)
+	}
+	if v == 0 {
+		return Decimal256{}, nil
 	}
 
 	if v < 0 {
@@ -316,7 +324,39 @@ func scalePositiveFloat64_256(v float64, prec, scale int32) (float64, error) {
 	return v, nil
 }
 
+// scaleMultipliersBig256 holds scaleMultipliers256 as big.Int values, built once.
+var scaleMultipliersBig256 = func() (out [len(scaleMultipliers256)]*big.Int) {
+	for i := range scaleMultipliers256 {
+		out[i] = scaleMultipliers256[i].BigInt()
+	}
+	return out
+}()
+
 func fromPositiveFloat64_256(v float64, prec, scale int32) (Decimal256, error) {
+	if scale >= 0 && scale <= int32(MaxScale[Decimal256]()) {
+		// Round the exact product v*10^scale to nearest even. Multiplying in
+		// float64 can lose coefficient digits before rounding.
+		if hi, lo, ok := roundScaledFloat64(v, scale); ok {
+			// roundScaledFloat64 returns ok=false for any result that needs
+			// more than 127 bits, so here it is below 2^127 < 10^39 and only
+			// prec <= 38 can overflow.
+			if prec <= 38 {
+				if pm := scaleMultipliers256[prec].arr; hi > pm[1] || (hi == pm[1] && lo >= pm[0]) {
+					return Decimal256{}, fmt.Errorf("cannot convert %f to decimal256(precision=%d, scale=%d): overflow", v, prec, scale)
+				}
+			}
+			return Decimal256{[4]uint64{lo, hi, 0, 0}}, nil
+		}
+		coefficient := roundScaledFloat64Big(v, scaleMultipliersBig256[scale])
+		if coefficient == nil {
+			return Decimal256{}, fmt.Errorf("cannot convert %f to decimal256", v)
+		}
+		if coefficient.Cmp(scaleMultipliersBig256[prec]) >= 0 {
+			return Decimal256{}, fmt.Errorf("cannot convert %f to decimal256(precision=%d, scale=%d): overflow", v, prec, scale)
+		}
+		return Decimal256FromBigInt(coefficient), nil
+	}
+
 	val, err := scalePositiveFloat64_256(v, prec, scale)
 	if err != nil {
 		return Decimal256{}, err

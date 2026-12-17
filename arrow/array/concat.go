@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"unsafe"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -577,7 +578,7 @@ func concatListView(data []arrow.ArrayData, offsetType arrow.FixedWidthDataType,
 // concat is the implementation for actually performing the concatenation of the arrow.ArrayData
 // objects that we can call internally for nested types.
 func concat(data []arrow.ArrayData, mem memory.Allocator) (arr arrow.ArrayData, err error) {
-	out := &Data{dtype: data[0].DataType(), nulls: 0}
+	out := &Data{dtype: data[0].DataType()}
 	out.refCount.Add(1)
 
 	defer func() {
@@ -588,17 +589,23 @@ func concat(data []arrow.ArrayData, mem memory.Allocator) (arr arrow.ArrayData, 
 			out.Release()
 		}
 	}()
+	var nulls int
 	for _, d := range data {
 		out.length += d.Len()
-		if out.nulls == UnknownNullCount || d.NullN() == UnknownNullCount {
-			out.nulls = UnknownNullCount
+		if nulls == UnknownNullCount {
 			continue
 		}
-		out.nulls += d.NullN()
+		dNulls := d.NullN()
+		if dNulls == UnknownNullCount {
+			nulls = UnknownNullCount
+			continue
+		}
+		nulls += dNulls
 	}
+	out.nulls.Store(int64(nulls))
 
 	out.buffers = make([]*memory.Buffer, len(data[0].Buffers()))
-	if out.nulls != 0 && out.dtype.ID() != arrow.NULL {
+	if nulls != 0 && out.dtype.ID() != arrow.NULL {
 		bm, err := concatBitmaps(data, 0, mem)
 		if err != nil {
 			return nil, err
@@ -664,31 +671,41 @@ func concat(data []arrow.ArrayData, mem memory.Allocator) (arr arrow.ArrayData, 
 		out.buffers[1] = concatFixedWidthBuffers(data, 1, dt.BitWidth()/8, out.length, mem)
 	case arrow.BinaryViewDataType:
 		out.buffers = out.buffers[:2]
-		for _, d := range data {
-			for _, buf := range d.Buffers()[2:] {
-				buf.Retain()
-				out.buffers = append(out.buffers, buf)
-			}
-		}
-
 		out.buffers[1] = concatFixedWidthBuffers(data, 1, arrow.ViewHeaderSizeBytes, out.length, mem)
 
 		var (
-			s                  = arrow.ViewHeaderTraits.CastFromBytes(out.buffers[1].Bytes())
-			i                  = data[0].Len()
-			precedingBufsCount int
+			s         = arrow.ViewHeaderTraits.CastFromBytes(out.buffers[1].Bytes())
+			i         int
+			prevBufs  []*memory.Buffer
+			bufOffset int32
 		)
 
-		for idx := 1; idx < len(data); idx++ {
-			precedingBufsCount += len(data[idx-1].Buffers()) - 2
+		for _, d := range data {
+			// Consecutive slices of the same array share their data buffers,
+			// so only append them once.
+			if bufs := d.Buffers()[2:]; !slices.Equal(bufs, prevBufs) {
+				bufOffset = int32(len(out.buffers) - 2)
+				for _, buf := range bufs {
+					buf.Retain()
+					out.buffers = append(out.buffers, buf)
+				}
+				prevBufs = bufs
+			}
 
-			for end := i + data[idx].Len(); i < end; i++ {
+			end := i + d.Len()
+			// With an offset of 0 the buffers of d come first in the output, or
+			// no buffers were added yet, so the header indices are already right.
+			if bufOffset == 0 {
+				i = end
+				continue
+			}
+
+			for ; i < end; i++ {
 				if s[i].IsInline() {
 					continue
 				}
 
-				bufIndex := s[i].BufferIndex() + int32(precedingBufsCount)
-				s[i].SetIndexOffset(bufIndex, s[i].BufferOffset())
+				s[i].SetIndexOffset(s[i].BufferIndex()+bufOffset, s[i].BufferOffset())
 			}
 		}
 	case arrow.BinaryDataType:
