@@ -21,18 +21,16 @@ on:
   pull_request:
     branches:
       - 'artie/**'
-
 permissions:
   contents: read
-
 jobs:
   rat:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-    # Same check as upstream's pre-commit rat hook.
-    - run: |
-        git archive HEAD --prefix=apache-arrow-go/ --output="$RUNNER_TEMP/apache-arrow-go.tar.gz"
-        dev/release/run_rat.sh "$RUNNER_TEMP/apache-arrow-go.tar.gz"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Same check as upstream's pre-commit rat hook.
+      - run: |
+          git archive HEAD --prefix=apache-arrow-go/ --output="$RUNNER_TEMP/apache-arrow-go.tar.gz"
+          dev/release/run_rat.sh "$RUNNER_TEMP/apache-arrow-go.tar.gz"
