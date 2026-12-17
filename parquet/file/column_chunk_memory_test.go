@@ -146,3 +146,49 @@ func TestGetStreamWithoutAllocator(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "bcd", string(got))
 }
+
+// valueReader has a dynamic type that can't be compared with ==.
+type valueReader struct {
+	parquet.BufferedReader
+	_ []int
+}
+
+func TestPageReaderAfterClose(t *testing.T) {
+	sc := schema.MustGroup(schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{
+		schema.NewInt32Node("i", parquet.Repetitions.Required, -1),
+	}, -1))
+	var out bytes.Buffer
+	w := file.NewParquetWriter(&out, sc, file.WithWriterProps(parquet.NewWriterProperties(parquet.WithDictionaryDefault(true))))
+	col, err := w.AppendRowGroup().NextColumn()
+	require.NoError(t, err)
+	_, err = col.(*file.Int32ColumnChunkWriter).WriteBatch(make([]int32, 100), nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, col.Close())
+	require.NoError(t, w.Close())
+
+	r, err := file.NewParquetReader(bytes.NewReader(out.Bytes()))
+	require.NoError(t, err)
+	defer r.Close()
+	pages, err := r.RowGroup(0).GetColumnPageReader(0)
+	require.NoError(t, err)
+	require.NoError(t, pages.Close())
+
+	// An error, not a panic or what looks like the end of the column.
+	require.False(t, pages.Next())
+	require.ErrorContains(t, pages.Err(), "after it was released")
+	_, err = pages.GetDictionaryPage()
+	require.ErrorContains(t, err, "after it was released")
+
+	s, err := (&parquet.ReaderProperties{}).GetStream(bytes.NewReader([]byte("abc")), 0, 3)
+	require.NoError(t, err)
+	s.(interface{ Release() }).Release()
+	pages, err = file.NewPageReader(s, 1, compress.Codecs.Uncompressed, nil, nil)
+	require.NoError(t, err)
+	pages.Reset(s, 1, compress.Codecs.Uncompressed, nil)
+	require.False(t, pages.Next())
+	require.ErrorContains(t, pages.Err(), "after it was released")
+
+	pages, err = file.NewPageReader(valueReader{BufferedReader: s}, 1, compress.Codecs.Uncompressed, nil, nil)
+	require.NoError(t, err)
+	require.NotPanics(t, func() { pages.Reset(valueReader{BufferedReader: s}, 1, compress.Codecs.Uncompressed, nil) })
+}

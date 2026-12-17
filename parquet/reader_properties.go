@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/internal/utils"
@@ -174,10 +175,17 @@ func (s *ownedStream) Next(n int) ([]byte, error) {
 	return view, err
 }
 
-// Release frees the section. Nothing may be read from the stream afterwards.
+// Release frees the section. Reading from the stream afterwards fails.
 func (s *ownedStream) Release() {
 	if s.data != nil {
 		s.mem.Free(s.data)
-		s.data, s.BufferedReader = nil, nil
+		s.data = nil
+		s.BufferedReader = utils.NewBufferedReader(io.NewSectionReader(releasedSection{}, 0, math.MaxInt64), 0)
 	}
+}
+
+type releasedSection struct{}
+
+func (releasedSection) ReadAt([]byte, int64) (int, error) {
+	return 0, errors.New("parquet: read from a column chunk after it was released")
 }

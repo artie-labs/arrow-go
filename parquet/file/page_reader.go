@@ -499,6 +499,7 @@ func (p *serializedPageReader) init(compressType compress.Compression, ctx *Cryp
 }
 
 // NewPageReader returns a page reader for the data which can be read from the provided reader and compression.
+// The page reader takes over r: Close, or Reset with another reader, releases it if it has a Release method.
 //
 // Deprecated: This function isn't properly safe for public API use and should not be utilized
 // anymore. It will be removed from the public interface soon to prevent usage outside of this package.
@@ -539,7 +540,8 @@ func (p *serializedPageReader) Reset(r parquet.BufferedReader, nrows int64, comp
 	}
 	p.rowsSeen, p.pageOrd, p.nrows = 0, 0, nrows
 	p.curPageHdr, p.curPage, p.err = nil, nil, nil
-	if p.r != r {
+	// Only compare a stream that can be released: other readers may not be comparable.
+	if _, ok := p.r.(interface{ Release() }); ok && p.r != r {
 		releaseStream(p.r)
 	}
 	p.r = r
