@@ -19,6 +19,7 @@ package file
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/apache/arrow-go/v18/internal/utils"
@@ -39,12 +40,16 @@ type RowGroupReader struct {
 	r             parquet.ReaderAtSeeker
 	fileMetadata  *metadata.FileMetaData
 	rgMetadata    *metadata.RowGroupMetaData
+	rgIdx         int
 	props         *parquet.ReaderProperties
+	sourceSize    int64
 	fileDecryptor encryption.FileDecryptor
+	chunkCache    *chunkCache
 
 	pageIndexReader   *metadata.PageIndexReader
 	rgPageIndexReader func() (*metadata.RowGroupPageIndexReader, error)
 	bufferPool        *sync.Pool
+	pageBuffers       chan pageReaderBuffers
 }
 
 // MetaData returns the metadata of the current Row Group
@@ -81,6 +86,46 @@ func (r *RowGroupReader) Column(i int) (ColumnChunkReader, error) {
 	}), nil
 }
 
+// columnChunkRange returns the byte range of col, bounded by sourceSz, the size
+// of the source being read. Metadata may be supplied by the caller through
+// WithMetadata, so its own recorded source size only tightens the bound.
+func columnChunkRange(fileMeta *metadata.FileMetaData, col *metadata.ColumnChunkMetaData, sourceSz int64) (start, length int64, err error) {
+	colStart := col.DataPageOffset()
+	if col.HasDictionaryPage() && col.DictionaryPageOffset() > 0 && colStart > col.DictionaryPageOffset() {
+		colStart = col.DictionaryPageOffset()
+	}
+
+	colLen := col.TotalCompressedSize()
+	if colStart < 0 || colLen < 0 {
+		return 0, 0, fmt.Errorf("invalid column chunk metadata, offset (%d) and length (%d) should both be positive", colStart, colLen)
+	}
+	if colStart > math.MaxInt64-colLen {
+		return 0, 0, fmt.Errorf("invalid column chunk metadata, offset (%d) + length (%d) overflows int64", colStart, colLen)
+	}
+
+	if metaSz := fileMeta.GetSourceFileSize(); metaSz > 0 && metaSz < sourceSz {
+		sourceSz = metaSz
+	}
+	legacy816 := fileMeta.WriterVersion().LessThan(metadata.Parquet816FixedVersion)
+	// colLen > sourceSz-colStart also rejects colLen > sourceSz without overflow,
+	// keeping the legacy padding below non-negative.
+	if colStart > sourceSz || colLen > sourceSz-colStart {
+		return 0, 0, fmt.Errorf("invalid column chunk metadata, offset (%d) and length (%d) exceed source size (%d)", colStart, colLen, sourceSz)
+	}
+
+	// PARQUET-816 workaround for old files created by older parquet-mr
+	if legacy816 {
+		// The Parquet MR writer had a bug in 1.2.8 and below where it didn't include the
+		// dictionary page header size in total_compressed_size and total_uncompressed_size
+		// (see IMPALA-694). We add padding to compensate.
+		bytesRemain := sourceSz - (colStart + colLen)
+		padding := utils.Min(maxDictHeaderSize, bytesRemain)
+		colLen += padding
+	}
+
+	return colStart, colLen, nil
+}
+
 func (r *RowGroupReader) GetColumnPageReader(i int) (PageReader, error) {
 	col, err := r.rgMetadata.ColumnChunk(i)
 	if err != nil {
@@ -92,38 +137,32 @@ func (r *RowGroupReader) GetColumnPageReader(i int) (PageReader, error) {
 		return nil, err
 	}
 
-	colStart := col.DataPageOffset()
-	if col.HasDictionaryPage() && col.DictionaryPageOffset() > 0 && colStart > col.DictionaryPageOffset() {
-		colStart = col.DictionaryPageOffset()
-	}
-
-	colLen := col.TotalCompressedSize()
-	// PARQUET-816 workaround for old files created by older parquet-mr
-	if r.fileMetadata.WriterVersion().LessThan(metadata.Parquet816FixedVersion) {
-		sourceSz := r.fileMetadata.GetSourceFileSize()
-		// The Parquet MR writer had a bug in 1.2.8 and below where it didn't include the
-		// dictionary page header size in total_compressed_size and total_uncompressed_size
-		// (see IMPALA-694). We add padding to compensate.
-		if colStart < 0 || colLen < 0 {
-			return nil, fmt.Errorf("invalid column chunk metadata, offset (%d) and length (%d) should both be positive", colStart, colLen)
+	var stream parquet.BufferedReader
+	if r.chunkCache != nil {
+		data, hit, err := r.chunkCache.take(r.rgIdx, i)
+		if err != nil {
+			return nil, err
 		}
-		if colStart > sourceSz || colLen > sourceSz {
-			return nil, fmt.Errorf("invalid column chunk metadata, offset (%d) and length (%d) must both be less than total source size (%d)", colStart, colLen, sourceSz)
+		if hit {
+			stream = utils.NewByteReader(data)
 		}
-		bytesRemain := sourceSz - (colStart + colLen)
-		padding := utils.Min(maxDictHeaderSize, bytesRemain)
-		colLen += padding
 	}
-
-	stream, err := r.props.GetStream(r.r, colStart, colLen)
-	if err != nil {
-		return nil, err
+	if stream == nil {
+		colStart, colLen, err := columnChunkRange(r.fileMetadata, col, r.sourceSize)
+		if err != nil {
+			return nil, err
+		}
+		stream, err = r.props.GetStream(r.r, colStart, colLen)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	descr := r.fileMetadata.Schema.Column(i)
 	cryptoMetadata := col.CryptoMetadata()
 	if cryptoMetadata == nil {
 		pr := &serializedPageReader{
+			bufferPool:              r.pageBuffers,
 			r:                       stream,
 			chunk:                   col,
 			colIdx:                  i,
@@ -178,9 +217,14 @@ func (r *RowGroupReader) GetColumnPageReader(i int) (PageReader, error) {
 		return pr, pr.init(col.Compression(), &ctx)
 	}
 
-	// column encrypted with it's own key
-	columnKeyMeta := cryptoMetadata.GetENCRYPTION_WITH_COLUMN_KEY().KeyMetadata
-	columnPath := cryptoMetadata.GetENCRYPTION_WITH_COLUMN_KEY().PathInSchema
+	if !cryptoMetadata.IsSetENCRYPTION_WITH_COLUMN_KEY() {
+		return nil, errors.New("parquet: column crypto metadata has neither footer key nor column key encryption set")
+	}
+
+	// column encrypted with its own key
+	colKey := cryptoMetadata.GetENCRYPTION_WITH_COLUMN_KEY()
+	columnKeyMeta := colKey.GetKeyMetadata()
+	columnPath := colKey.GetPathInSchema()
 
 	metaDecryptor, err := r.fileDecryptor.GetColumnMetaDecryptor(parquet.ColumnPath(columnPath).String(), string(columnKeyMeta), "")
 	if err != nil {

@@ -1219,6 +1219,9 @@ func TestColumnChunkBoundsObserver(t *testing.T) {
 }
 
 func TestWriteBloomFilters(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
 	input1 := []parquet.ByteArray{
 		parquet.ByteArray("hello"),
 		parquet.ByteArray("world"),
@@ -1237,6 +1240,7 @@ func TestWriteBloomFilters(t *testing.T) {
 	chunk := size / 2
 
 	props := parquet.NewWriterProperties(
+		parquet.WithAllocator(mem),
 		parquet.WithDictionaryDefault(false),
 		parquet.WithBloomFilterEnabledFor("col1", true),
 		parquet.WithBatchSize(int64(chunk)),
@@ -1252,7 +1256,8 @@ func TestWriteBloomFilters(t *testing.T) {
 		schema.FieldList{field1, field2}, -1)
 	require.NoError(t, err)
 
-	sink := encoding.NewBufferWriter(0, memory.DefaultAllocator)
+	sink := encoding.NewBufferWriter(0, mem)
+	defer sink.Release()
 	writer := file.NewParquetWriter(sink, sc, file.WithWriterProps(props))
 
 	rgw := writer.AppendRowGroup()
@@ -1285,6 +1290,7 @@ func TestWriteBloomFilters(t *testing.T) {
 
 	rdr, err := file.NewParquetReader(bytes.NewReader(sink.Bytes()))
 	require.NoError(t, err)
+	defer rdr.Close()
 
 	bloom := rdr.GetBloomFilterReader()
 	bloomRgr, err := bloom.RowGroup(0)
@@ -1308,12 +1314,16 @@ func TestWriteBloomFilters(t *testing.T) {
 }
 
 func TestWriteDictionaryBloomFilterAfterFallback(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
 	values := []parquet.ByteArray{
 		parquet.ByteArray("alpha"),
 		parquet.ByteArray("beta"),
 		parquet.ByteArray("alpha"),
 	}
 	props := parquet.NewWriterProperties(
+		parquet.WithAllocator(mem),
 		parquet.WithDictionaryDefault(true),
 		parquet.WithDictionaryPageSizeLimit(1),
 		parquet.WithBloomFilterEnabledFor("values", true),
@@ -1323,7 +1333,7 @@ func TestWriteDictionaryBloomFilterAfterFallback(t *testing.T) {
 	sc, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{field}, -1)
 	require.NoError(t, err)
 
-	sink := encoding.NewBufferWriter(0, memory.DefaultAllocator)
+	sink := encoding.NewBufferWriter(0, mem)
 	defer sink.Release()
 	writer := file.NewParquetWriter(sink, sc, file.WithWriterProps(props))
 	rowGroup := writer.AppendRowGroup()
@@ -1349,9 +1359,82 @@ func TestWriteDictionaryBloomFilterAfterFallback(t *testing.T) {
 	}))
 }
 
+func TestWriteBloomFilterColumnKeyEncryption(t *testing.T) {
+	const (
+		footerKey = "0123456789012345"
+		columnKey = "1234567890123450"
+	)
+
+	for _, plaintextFooter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("plaintext_footer=%t", plaintextFooter), func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			encOpts := []parquet.EncryptOption{
+				parquet.WithFooterKeyID("kf"),
+				parquet.WithEncryptedColumns(parquet.ColumnPathToEncryptionPropsMap{
+					"values": parquet.NewColumnEncryptionProperties("values",
+						parquet.WithKey(columnKey), parquet.WithKeyID("kc")),
+				}),
+			}
+			if plaintextFooter {
+				encOpts = append(encOpts, parquet.WithPlaintextFooter())
+			}
+			props := parquet.NewWriterProperties(
+				parquet.WithAllocator(mem),
+				parquet.WithEncryptionProperties(parquet.NewFileEncryptionProperties(footerKey, encOpts...)),
+				parquet.WithBloomFilterEnabledFor("values", true),
+			)
+
+			field := schema.NewByteArrayNode("values", parquet.Repetitions.Required, -1)
+			sc, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{field}, -1)
+			require.NoError(t, err)
+
+			sink := encoding.NewBufferWriter(0, mem)
+			defer sink.Release()
+			writer := file.NewParquetWriter(sink, sc, file.WithWriterProps(props))
+			rowGroup, err := writer.AppendRowGroupChecked()
+			require.NoError(t, err)
+			column, err := rowGroup.NextColumn()
+			require.NoError(t, err)
+			_, err = column.(*file.ByteArrayColumnChunkWriter).WriteBatch(
+				[]parquet.ByteArray{parquet.ByteArray("alpha"), parquet.ByteArray("beta")}, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, column.Close())
+			require.NoError(t, rowGroup.Close())
+			require.NoError(t, writer.Close())
+
+			readProps := parquet.NewReaderProperties(mem)
+			readProps.FileDecryptProps = parquet.NewFileDecryptionProperties(
+				parquet.WithFooterKey(footerKey),
+				parquet.WithColumnKeys(parquet.ColumnPathToDecryptionPropsMap{
+					"values": parquet.NewColumnDecryptionProperties("values", parquet.WithDecryptKey(columnKey)),
+				}))
+			reader, err := file.NewParquetReader(bytes.NewReader(sink.Bytes()), file.WithReadProps(readProps))
+			require.NoError(t, err)
+			defer reader.Close()
+
+			rowGroupBloom, err := reader.GetBloomFilterReader().RowGroup(0)
+			require.NoError(t, err)
+			filter, err := rowGroupBloom.GetColumnBloomFilter(0)
+			require.NoError(t, err)
+			require.NotNil(t, filter)
+
+			typedFilter := metadata.TypedBloomFilter[parquet.ByteArray]{BloomFilter: filter}
+			assert.True(t, typedFilter.Check(parquet.ByteArray("alpha")))
+			assert.True(t, typedFilter.Check(parquet.ByteArray("beta")))
+			assert.False(t, typedFilter.Check(parquet.ByteArray("gamma")))
+		})
+	}
+}
+
 func TestWriteDictionaryBloomFilterAcrossPages(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
 	values := []int32{7, 42, 7, 99, 42, 7}
 	props := parquet.NewWriterProperties(
+		parquet.WithAllocator(mem),
 		parquet.WithDictionaryDefault(true),
 		parquet.WithDataPageSize(1),
 		parquet.WithBatchSize(2),
@@ -1362,7 +1445,7 @@ func TestWriteDictionaryBloomFilterAcrossPages(t *testing.T) {
 	sc, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{field}, -1)
 	require.NoError(t, err)
 
-	sink := encoding.NewBufferWriter(0, memory.DefaultAllocator)
+	sink := encoding.NewBufferWriter(0, mem)
 	defer sink.Release()
 	writer := file.NewParquetWriter(sink, sc, file.WithWriterProps(props))
 	rowGroup := writer.AppendRowGroup()
@@ -2116,7 +2199,9 @@ func TestEncryptedPageLimitClose(t *testing.T) {
 			const key = "0123456789012345"
 			props := parquet.NewWriterProperties(parquet.WithAllocator(mem),
 				parquet.WithEncryptionProperties(parquet.NewFileEncryptionProperties(key)),
-				parquet.WithDictionaryDefault(tc.dictionary), parquet.WithBatchSize(1), parquet.WithDataPageSize(1))
+				parquet.WithDictionaryDefault(tc.dictionary),
+				parquet.WithDictionaryCostFallbackFor("col", false),
+				parquet.WithBatchSize(1), parquet.WithDataPageSize(1))
 			sc, err := schema.NewGroupNode("schema", parquet.Repetitions.Required,
 				schema.FieldList{schema.NewInt32Node("col", parquet.Repetitions.Required, -1)}, -1)
 			require.NoError(t, err)

@@ -359,7 +359,7 @@ func (c *CastSuite) TestCanCast() {
 	canCast(arrow.FixedWidthTypes.Boolean, []arrow.DataType{arrow.FixedWidthTypes.Boolean})
 	canCast(arrow.FixedWidthTypes.Boolean, numericTypes)
 	canCast(arrow.FixedWidthTypes.Boolean, []arrow.DataType{arrow.BinaryTypes.String, arrow.BinaryTypes.LargeString})
-	cannotCast(&arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.FixedWidthTypes.Boolean}, []arrow.DataType{arrow.FixedWidthTypes.Boolean})
+	canCast(&arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.FixedWidthTypes.Boolean}, []arrow.DataType{arrow.FixedWidthTypes.Boolean})
 
 	cannotCast(arrow.FixedWidthTypes.Boolean, []arrow.DataType{arrow.Null})
 	cannotCast(arrow.FixedWidthTypes.Boolean, []arrow.DataType{arrow.BinaryTypes.Binary, arrow.BinaryTypes.LargeBinary})
@@ -597,6 +597,49 @@ func (c *CastSuite) TestNumericToBoolFloat32SpecialValues() {
 	defer expected.Release()
 
 	checkCast(c.T(), sliced, expected, *compute.DefaultCastOptions(true))
+}
+
+func (c *CastSuite) TestNumericToBoolChunked() {
+	// The executor writes all chunks into one preallocated output, so each
+	// chunk after the first starts at a non-zero output offset. The chunk
+	// lengths put those offsets at bits 3, 8 and 19, and the last chunk is
+	// long enough to take the SIMD path at a non-byte-aligned offset.
+	chunks := []string{
+		`[1, 0, 2]`,
+		`[0, null, 5, 5, 0]`,
+		`[1, 1, 0, null, 1, 0, 1, 1, 1, 0, 1]`,
+		`[0, 1, 1, 1, 0, 0, 1, null, 1, 0]`,
+	}
+	expected, _, _ := array.FromJSON(c.mem, arrow.FixedWidthTypes.Boolean, strings.NewReader(`[
+		true, false, true,
+		false, null, true, true, false,
+		true, true, false, null, true, false, true, true, true, false, true,
+		false, true, true, true, false, false, true, null, true, false]`))
+	defer expected.Release()
+	expChunked := arrow.NewChunked(arrow.FixedWidthTypes.Boolean, []arrow.Array{expected})
+	defer expChunked.Release()
+
+	for _, dt := range numericTypes {
+		c.Run(dt.String(), func() {
+			arrs := make([]arrow.Array, len(chunks))
+			for i, chunk := range chunks {
+				arr, _, err := array.FromJSON(c.mem, dt, strings.NewReader(chunk))
+				c.Require().NoError(err)
+				defer arr.Release()
+				arrs[i] = arr
+			}
+			chunked := arrow.NewChunked(dt, arrs)
+			defer chunked.Release()
+
+			in := compute.NewDatum(chunked)
+			defer in.Release()
+			out, err := compute.CastDatum(context.Background(), in,
+				compute.SafeCastOptions(arrow.FixedWidthTypes.Boolean))
+			c.Require().NoError(err)
+			defer out.Release()
+			assertDatumsEqual(c.T(), &compute.ChunkedDatum{Value: expChunked}, out, nil, nil)
+		})
+	}
 }
 
 func (c *CastSuite) StringToBool() {
@@ -1559,6 +1602,12 @@ func (c *CastSuite) TestFloatingToDecimal() {
 	type decFunc func(int32, int32) arrow.DataType
 
 	for _, decType := range []decFunc{dec128, dec256} {
+		c.checkCast(arrow.PrimitiveTypes.Float64, decType(24, 23),
+			`[1, -1, null]`, `["1.00000000000000000000000", "-1.00000000000000000000000", null]`)
+
+		c.checkCast(arrow.PrimitiveTypes.Float64, decType(26, 18),
+			`[12345678, -12345678]`, `["12345678.000000000000000000", "-12345678.000000000000000000"]`)
+
 		// 2**64 + 2**41 (exactly representable as a float)
 		c.checkCast(arrow.PrimitiveTypes.Float32, decType(20, 0),
 			`[1.8446746e+19, -1.8446746e+19]`,
@@ -1574,8 +1623,37 @@ func (c *CastSuite) TestFloatingToDecimal() {
 
 		c.checkCast(arrow.PrimitiveTypes.Float64, decType(20, 4),
 			`[1.8446744073709556e+15, -1.8446744073709556e+15]`,
-			`[1844674407370955.5712, -1844674407370955.5712]`)
+			`[1844674407370955.5000, -1844674407370955.5000]`)
 	}
+
+	c.Run("non-finite", func() {
+		nonFinite := []float64{math.NaN(), math.Inf(1), math.Inf(-1)}
+		inputs := make([]arrow.Array, 0, len(nonFinite)*2)
+		for _, v := range nonFinite {
+			b32 := array.NewFloat32Builder(c.mem)
+			b32.Append(float32(v))
+			arr32 := b32.NewArray()
+			b32.Release()
+			defer arr32.Release()
+			inputs = append(inputs, arr32)
+
+			b64 := array.NewFloat64Builder(c.mem)
+			b64.Append(v)
+			arr64 := b64.NewArray()
+			b64.Release()
+			defer arr64.Release()
+			inputs = append(inputs, arr64)
+		}
+
+		for _, scale := range []int32{2, -2} {
+			for _, decType := range []arrow.DataType{dec128(5, scale), dec256(5, scale)} {
+				opts := *compute.SafeCastOptions(decType)
+				for _, arr := range inputs {
+					checkCastFails(c.T(), arr, opts)
+				}
+			}
+		}
+	})
 }
 
 func (c *CastSuite) TestDecimalToFloating() {
@@ -2093,11 +2171,11 @@ func (c *CastSuite) TestBinaryLikeToBinaryViewLargePayload() {
 	}
 }
 
-// TestMultiBufferViewInputCoalesced verifies that a BinaryView/StringView
-// input whose payload already spans multiple builder blocks (>32KB) must
-// be coalesced into a single-buffer view before entering compute, since
-// exec.ArraySpan's fixed [3]BufferSpan cannot carry multi-buffer views.
-func (c *CastSuite) TestMultiBufferViewInputCoalesced() {
+// TestMultiBufferViewInput verifies casting BinaryView/StringView inputs whose
+// payload spans multiple builder blocks (>32KB). View-to-binary casts
+// materialize directly from all variadic data buffers, while
+// BinaryView<->StringView preserves the multi-buffer layout zero-copy.
+func (c *CastSuite) TestMultiBufferViewInput() {
 	const (
 		perValue = 200
 		count    = 500 // ~100KB of non-inline payload, forces multi-buffer view
@@ -2172,9 +2250,14 @@ func (c *CastSuite) TestMultiBufferViewInputCoalesced() {
 
 		sv := got.(*array.StringView)
 		c.Equal(count, sv.Len())
-		c.LessOrEqualf(len(got.Data().Buffers()), 3,
-			"coalesced output must fit in ArraySpan's 3 buffers, got %d",
-			len(got.Data().Buffers()))
+		c.Equal(len(in.Data().Buffers()), len(got.Data().Buffers()))
+		c.Greater(len(got.Data().Buffers()), 3)
+		for i := range in.Data().Buffers() {
+			c.Same(in.Data().Buffers()[i], got.Data().Buffers()[i])
+		}
+		for i := 0; i < sv.Len(); i++ {
+			c.Equalf(longStr, sv.Value(i), "row %d mismatch", i)
+		}
 	})
 }
 
@@ -2285,11 +2368,9 @@ func (c *CastSuite) TestNumericToStringViewLargePayload() {
 	})
 }
 
-// TestChunkedMultiBufferViewInputCoalesced verifies that a *ChunkedDatum
-// whose chunks are multi-buffer view arrays must also be coalesced by
-// the cast meta function before dispatch; otherwise executor.SetMembers
-// on the second chunk panics.
-func (c *CastSuite) TestChunkedMultiBufferViewInputCoalesced() {
+// TestChunkedMultiBufferViewInput verifies casting a *ChunkedDatum whose
+// chunks are multi-buffer view arrays directly into String without coalescing.
+func (c *CastSuite) TestChunkedMultiBufferViewInput() {
 	const (
 		perValue = 200
 		count    = 500 // ~100KB non-inline payload per chunk
@@ -2887,6 +2968,31 @@ func (c *CastSuite) TestTimestampToTimestampSimpleTimezone() {
 		arrow.FixedWidthTypes.Timestamp_us,
 		`["2023-01-01T19:25:00.123456+00:00", null, "2023-01-01T19:25:00.123456+00:00"]`,
 		`["2023-01-01T19:25:00.123456+00:00", null, "2023-01-01T19:25:00.123456+00:00"]`)
+}
+
+func (c *CastSuite) TestTimestampToTimestampTimezoneSlicedAndChunked() {
+	to := &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}
+	opts := compute.SafeCastOptions(to)
+
+	arr, _, _ := array.FromJSON(c.mem, &arrow.TimestampType{Unit: arrow.Microsecond}, strings.NewReader(`[1, 2, null, 4]`))
+	defer arr.Release()
+	sliced := array.NewSlice(arr, 1, 4)
+	defer sliced.Release()
+	c.checkCastArr(sliced, to, `[2, null, 4]`, *opts)
+
+	chunked := arrow.NewChunked(arr.DataType(), []arrow.Array{arr, sliced})
+	defer chunked.Release()
+	exp, _, _ := array.FromJSON(c.mem, to, strings.NewReader(`[1, 2, null, 4, 2, null, 4]`))
+	defer exp.Release()
+	expChunked := arrow.NewChunked(to, []arrow.Array{exp})
+	defer expChunked.Release()
+
+	in := compute.NewDatum(chunked)
+	defer in.Release()
+	out, err := compute.CastDatum(context.Background(), in, opts)
+	c.Require().NoError(err)
+	defer out.Release()
+	assertDatumsEqual(c.T(), &compute.ChunkedDatum{Value: expChunked}, out, nil, nil)
 }
 
 func (c *CastSuite) TestTimestampToTimestamp() {
@@ -3565,6 +3671,41 @@ func (c *CastSuite) TestBooleanToNumber() {
 	}
 }
 
+func (c *CastSuite) TestBooleanSliced() {
+	// Every value before the slices is true, so a cast which reads the value
+	// bitmap from bit 0 instead of from the slice offset turns the false
+	// value at index 9 into a true one. Offset 9 starts the slice in the
+	// second byte of the bitmap.
+	arr, _, _ := array.FromJSON(c.mem, arrow.FixedWidthTypes.Boolean, strings.NewReader(
+		`[true, true, true, true, true, true, true, true, true, false, null, true]`))
+	defer arr.Release()
+
+	tests := []struct {
+		offset  int64
+		numbers string
+		text    string
+	}{
+		{3, `[1, 1, 1, 1, 1, 1, 0, null, 1]`,
+			`["true", "true", "true", "true", "true", "true", "false", null, "true"]`},
+		{9, `[0, null, 1]`, `["false", null, "true"]`},
+	}
+	for _, tt := range tests {
+		sliced := array.NewSlice(arr, tt.offset, int64(arr.Len()))
+		defer sliced.Release()
+
+		for _, dt := range numericTypes {
+			c.Run(fmt.Sprintf("%s/offset=%d", dt, tt.offset), func() {
+				c.checkCastArr(sliced, dt, tt.numbers, *compute.DefaultCastOptions(true))
+			})
+		}
+		for _, dt := range []arrow.DataType{arrow.BinaryTypes.String, arrow.BinaryTypes.LargeString, arrow.BinaryTypes.StringView} {
+			c.Run(fmt.Sprintf("%s/offset=%d", dt, tt.offset), func() {
+				c.checkCastArr(sliced, dt, tt.text, *compute.DefaultCastOptions(true))
+			})
+		}
+	}
+}
+
 func (c *CastSuite) TestIdentityCasts() {
 	c.checkCastSelfZeroCopy(arrow.FixedWidthTypes.Boolean, `[false, true, null, false]`)
 
@@ -4014,6 +4155,45 @@ func (c *CastSuite) TestStructToDifferentNullabilityStruct() {
 	})
 }
 
+func (c *CastSuite) TestStructToStructSliced() {
+	srcType := arrow.StructOf(
+		arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int8, Nullable: true},
+		arrow.Field{Name: "b", Type: arrow.PrimitiveTypes.Int8, Nullable: true},
+	)
+	destType := arrow.StructOf(
+		arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		arrow.Field{Name: "b", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	)
+
+	src, _, err := array.FromJSON(c.mem, srcType, strings.NewReader(`[
+		{"a": 1, "b": 6},
+		{"a": 2, "b": null},
+		null,
+		{"a": 4, "b": 9},
+		{"a": null, "b": 10}
+	]`))
+	c.Require().NoError(err)
+	defer src.Release()
+
+	dest, _, err := array.FromJSON(c.mem, destType, strings.NewReader(`[
+		{"a": 1, "b": 6},
+		{"a": 2, "b": null},
+		null,
+		{"a": 4, "b": 9},
+		{"a": null, "b": 10}
+	]`))
+	c.Require().NoError(err)
+	defer dest.Release()
+
+	for _, bounds := range [][2]int64{{1, 4}, {2, 5}, {3, 5}, {4, 5}} {
+		srcSlice := array.NewSlice(src, bounds[0], bounds[1])
+		destSlice := array.NewSlice(dest, bounds[0], bounds[1])
+		checkCast(c.T(), srcSlice, destSlice, *compute.DefaultCastOptions(true))
+		srcSlice.Release()
+		destSlice.Release()
+	}
+}
+
 func (c *CastSuite) smallIntArrayFromJSON(data string) arrow.Array {
 	arr, _, _ := array.FromJSON(c.mem, types.NewSmallintType(), strings.NewReader(data))
 	return arr
@@ -4069,6 +4249,16 @@ func (c *CastSuite) TestFromDictionary() {
 
 	dictionaries := []arrow.Array{}
 
+	bools, _, err := array.FromJSON(c.mem, arrow.FixedWidthTypes.Boolean, strings.NewReader(`[true, false, true, false, null]`))
+	c.Require().NoError(err)
+	defer bools.Release()
+	dictionaries = append(dictionaries, bools)
+
+	dates, _, err := array.FromJSON(c.mem, arrow.FixedWidthTypes.Date32, strings.NewReader(`[0, 1, -1, 2, null]`))
+	c.Require().NoError(err)
+	defer dates.Release()
+	dictionaries = append(dictionaries, dates)
+
 	for _, ty := range numericTypes {
 		a, _, _ := array.FromJSON(c.mem, ty, strings.NewReader(`[23, 12, 45, 12, null]`))
 		defer a.Release()
@@ -4096,7 +4286,6 @@ func (c *CastSuite) TestFromDictionary() {
 			expected.Release()
 			exp.Release()
 			dictArr.Release()
-			return
 		}
 	}
 }
@@ -4146,6 +4335,56 @@ func TestCastToStringReleasesBuilderArray(t *testing.T) {
 				out, err := compute.CastArray(ctx, in, compute.SafeCastOptions(outType))
 				require.NoError(t, err)
 				defer out.Release()
+				assertArraysEqual(t, expected, out)
+			})
+		}
+	}
+}
+
+func TestCastFixedSizeBinaryToBinaryNoLeak(t *testing.T) {
+	fsbt := &arrow.FixedSizeBinaryType{ByteWidth: 3}
+	tests := []struct {
+		outType      arrow.DataType
+		unslicedJSON string
+		slicedJSON   string
+	}{
+		{arrow.BinaryTypes.Binary, `["YWJj", "ZGVm", null, "eHl6"]`, `["ZGVm", null, "eHl6"]`},
+		{arrow.BinaryTypes.LargeBinary, `["YWJj", "ZGVm", null, "eHl6"]`, `["ZGVm", null, "eHl6"]`},
+		{arrow.BinaryTypes.String, `["abc", "def", null, "xyz"]`, `["def", null, "xyz"]`},
+		{arrow.BinaryTypes.LargeString, `["abc", "def", null, "xyz"]`, `["def", null, "xyz"]`},
+	}
+
+	for _, tt := range tests {
+		for _, sliced := range []bool{false, true} {
+			name := fmt.Sprintf("%s->%s", fsbt, tt.outType)
+			if sliced {
+				name += "/sliced"
+			}
+			t.Run(name, func(t *testing.T) {
+				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+				defer mem.AssertSize(t, 0)
+				ctx := compute.WithAllocator(context.Background(), mem)
+
+				in, _, err := array.FromJSON(mem, fsbt, strings.NewReader(`["YWJj", "ZGVm", null, "eHl6"]`))
+				require.NoError(t, err)
+				defer in.Release()
+
+				expJSON := tt.unslicedJSON
+				if sliced {
+					s := array.NewSlice(in, 1, 4)
+					defer s.Release()
+					in = s
+					expJSON = tt.slicedJSON
+				}
+
+				expected, _, err := array.FromJSON(mem, tt.outType, strings.NewReader(expJSON))
+				require.NoError(t, err)
+				defer expected.Release()
+
+				out, err := compute.CastArray(ctx, in, compute.SafeCastOptions(tt.outType))
+				require.NoError(t, err)
+				defer out.Release()
+				require.Equal(t, 1, out.NullN())
 				assertArraysEqual(t, expected, out)
 			})
 		}
@@ -4239,6 +4478,44 @@ func BenchmarkCasting(b *testing.B) {
 				b.Run(fmt.Sprintf("sz=%d/nullprob=%.2f/from=%s/to=%s/safe=%t", arraySize, nullProb, tt.from, tt.to, tt.safe), func(b *testing.B) {
 					tt.fn(b, tt.from, tt.to, *opts, arraySize, tt.min, tt.max, nullProb)
 				})
+			}
+		}
+	}
+}
+
+func TestIntegerToDecimalScalarMatchesArray(t *testing.T) {
+	ctx := context.Background()
+	for _, from := range []arrow.DataType{
+		arrow.PrimitiveTypes.Int8, arrow.PrimitiveTypes.Uint8,
+		arrow.PrimitiveTypes.Int16, arrow.PrimitiveTypes.Uint16,
+		arrow.PrimitiveTypes.Int32, arrow.PrimitiveTypes.Uint32,
+		arrow.PrimitiveTypes.Int64, arrow.PrimitiveTypes.Uint64,
+	} {
+		val, err := scalar.ParseScalar(from, "7")
+		require.NoError(t, err)
+		arr, err := scalar.MakeArrayFromScalar(val, 1, memory.DefaultAllocator)
+		require.NoError(t, err)
+		defer arr.Release()
+
+		for _, scale := range []int32{-2, 0, 2} {
+			for precision := int32(1); precision <= 38; precision++ {
+				for _, to := range []arrow.DataType{
+					&arrow.Decimal128Type{Precision: precision, Scale: scale},
+					&arrow.Decimal256Type{Precision: precision, Scale: scale},
+				} {
+					got, scalarErr := val.CastTo(to)
+					out, arrayErr := compute.CastArray(ctx, arr, compute.SafeCastOptions(to))
+					if arrayErr != nil {
+						assert.ErrorIs(t, scalarErr, arrow.ErrInvalid, "%s to %s", from, to)
+						continue
+					}
+					want, err := scalar.GetScalar(out, 0)
+					out.Release()
+					require.NoError(t, err)
+					if assert.NoError(t, scalarErr, "%s to %s", from, to) {
+						assert.True(t, scalar.Equals(want, got), "%s to %s: want %s, got %s", from, to, want, got)
+					}
+				}
 			}
 		}
 	}

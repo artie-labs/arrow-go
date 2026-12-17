@@ -30,7 +30,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/decimal"
-	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/internal/utils"
 	"github.com/apache/arrow-go/v18/parquet"
@@ -101,12 +100,32 @@ func (lr *leafReader) IsOrHasRepeatedChild() bool { return false }
 func (lr *leafReader) LoadBatch(nrecords int64) (err error) {
 	lr.releaseOut()
 	lr.recordRdr.Reset()
-	// The binary builder was reset by GetBuilderChunks() at the end of the
-	// previous LoadBatch. Pre-allocate its data buffer now, while it's fresh.
-	lr.reserveBinaryData(nrecords)
+	if nrecords < 0 {
+		return lr.recordRdr.Reserve(nrecords)
+	}
+	if nrecords > 0 {
+		if rdr, ok := lr.recordRdr.(interface {
+			HasNext() bool
+			Err() error
+		}); ok {
+			for lr.recordRdr.HasMore() && !rdr.HasNext() {
+				if err := rdr.Err(); err != nil {
+					return err
+				}
+				if err = lr.nextRowGroup(0); err != nil {
+					return err
+				}
+			}
+		}
+		if lr.recordRdr.HasMore() {
+			// The binary builder was reset by GetBuilderChunks() at the end of the
+			// previous LoadBatch. Pre-allocate its data buffer now, while it's fresh.
+			lr.reserveBinaryData(nrecords)
 
-	if err := lr.recordRdr.Reserve(nrecords); err != nil {
-		return err
+			if err := lr.recordRdr.Reserve(nrecords); err != nil {
+				return err
+			}
+		}
 	}
 	for nrecords > 0 {
 		if !lr.recordRdr.HasMore() {
@@ -298,7 +317,8 @@ func (sr *structReader) GetRepLevels() ([]int16, error) {
 }
 
 func (sr *structReader) SeekToRow(rowIdx int64) error {
-	if !sr.props.Parallel {
+	conc := sr.props.columnConcurrency(len(sr.children))
+	if conc <= 1 {
 		var firstErr error
 		for _, rdr := range sr.children {
 			if err := rdr.SeekToRow(rowIdx); err != nil && firstErr == nil {
@@ -309,8 +329,8 @@ func (sr *structReader) SeekToRow(rowIdx int64) error {
 	}
 
 	var g errgroup.Group
+	g.SetLimit(conc)
 	for _, rdr := range sr.children {
-		rdr := rdr
 		g.Go(func() error {
 			return rdr.SeekToRow(rowIdx)
 		})
@@ -320,7 +340,8 @@ func (sr *structReader) SeekToRow(rowIdx int64) error {
 }
 
 func (sr *structReader) LoadBatch(nrecords int64) error {
-	if !sr.props.Parallel {
+	conc := sr.props.columnConcurrency(len(sr.children))
+	if conc <= 1 {
 		var firstErr error
 		for _, rdr := range sr.children {
 			if err := rdr.LoadBatch(nrecords); err != nil && firstErr == nil {
@@ -330,13 +351,9 @@ func (sr *structReader) LoadBatch(nrecords int64) error {
 		return firstErr
 	}
 
-	// Load batches in parallel
-	// When reading structs with large numbers of columns, the serial load is very slow.
-	// This is especially true when reading Cloud Storage. Loading concurrently
-	// greatly improves performance.
-	g := new(errgroup.Group)
+	var g errgroup.Group
+	g.SetLimit(conc)
 	for _, rdr := range sr.children {
-		rdr := rdr
 		g.Go(func() error {
 			return rdr.LoadBatch(nrecords)
 		})
@@ -1004,7 +1021,7 @@ func transferDecimalIntegerValues[In parquetInteger](values []In, dt arrow.Type)
 		data := make([]byte, arrow.Decimal128Traits.BytesRequired(len(values)))
 		out := arrow.Decimal128Traits.CastFromBytes(data)
 		for i, value := range values {
-			out[i] = decimal128.FromI64(int64(value))
+			out[i] = decimal.Decimal128FromI64(int64(value))
 		}
 		return data
 	case arrow.DECIMAL256:
@@ -1049,14 +1066,14 @@ func uint64FromBigEndianShifted(buf []byte) uint64 {
 
 // parquet's defined encoding for decimal data is for it to be written as big
 // endian bytes, so convert a bit endian byte order to a decimal128
-func bigEndianToDecimal128(buf []byte) (decimal128.Num, error) {
+func bigEndianToDecimal128(buf []byte) (decimal.Decimal128, error) {
 	const (
 		minDecimalBytes = 1
 		maxDecimalBytes = 16
 	)
 
 	if len(buf) < minDecimalBytes || len(buf) > maxDecimalBytes {
-		return decimal128.Num{}, fmt.Errorf("length of byte array passed to bigEndianToDecimal128 was %d but must be between %d and %d",
+		return decimal.Decimal128{}, fmt.Errorf("length of byte array passed to bigEndianToDecimal128 was %d but must be between %d and %d",
 			len(buf), minDecimalBytes, maxDecimalBytes)
 	}
 
@@ -1099,7 +1116,7 @@ func bigEndianToDecimal128(buf []byte) (decimal128.Num, error) {
 		lo |= int64(lowBits)
 	}
 
-	return decimal128.New(hi, uint64(lo)), nil
+	return decimal.NewDecimal128(hi, uint64(lo)), nil
 }
 
 func bigEndianToDecimal256(buf []byte) (decimal.Decimal256, error) {

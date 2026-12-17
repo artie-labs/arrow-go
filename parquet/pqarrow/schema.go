@@ -24,7 +24,7 @@ import (
 	"strconv"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -505,7 +505,7 @@ func arrowTimestamp(logical schema.TimestampLogicalType) (arrow.DataType, error)
 }
 
 func arrowDecimal(logical schema.DecimalLogicalType) arrow.DataType {
-	if logical.Precision() <= decimal128.MaxPrecision {
+	if logical.Precision() <= int32(decimal.MaxPrecision[decimal.Decimal128]()) {
 		return &arrow.Decimal128Type{Precision: logical.Precision(), Scale: logical.Scale()}
 	}
 	return &arrow.Decimal256Type{Precision: logical.Precision(), Scale: logical.Scale()}
@@ -1133,9 +1133,12 @@ func getNestedFactory(origin, inferred arrow.DataType) func(fieldList []arrow.Fi
 		}
 	case arrow.MAP:
 		if origin.ID() == arrow.MAP {
+			keysSorted := origin.(*arrow.MapType).KeysSorted
 			return func(list []arrow.Field) arrow.DataType {
 				valType := list[0].Type.(*arrow.StructType)
-				return arrow.MapOfFields(valType.Field(0), valType.Field(1))
+				typ := arrow.MapOfFields(valType.Field(0), valType.Field(1))
+				typ.KeysSorted = keysSorted
+				return typ
 			}
 		}
 	}
@@ -1209,6 +1212,10 @@ func applyOriginalStorageMetadata(origin arrow.Field, inferred *SchemaField) (mo
 		}
 
 		modified = origin.Type.ID() != inferred.Field.Type.ID()
+		if m, ok := origin.Type.(*arrow.MapType); ok {
+			// Parquet has no sorted keys flag, so the inferred map never has it.
+			modified = modified || m.KeysSorted
+		}
 		childModified, err := applyOriginalMetadata(arrow.Field{Type: origin.Type.(arrow.ListLikeType).Elem()}, &inferred.Children[0])
 		if err != nil {
 			return modified, err
@@ -1225,10 +1232,15 @@ func applyOriginalStorageMetadata(origin arrow.Field, inferred *SchemaField) (mo
 		tsOtype := origin.Type.(*arrow.TimestampType)
 		tsInfType := inferred.Field.Type.(*arrow.TimestampType)
 
-		// if the unit is the same and the data is tz-aware, then set the original time zone
+		// if the data is tz-aware, then set the original time zone
 		// since parquet has no native storage of timezones
-		if tsOtype.Unit == tsInfType.Unit && tsInfType.TimeZone == "UTC" && tsOtype.TimeZone != "" {
-			inferred.Field.Type = origin.Type
+		if tsInfType.TimeZone == "UTC" && tsOtype.TimeZone != "" {
+			if tsOtype.Unit == tsInfType.Unit {
+				inferred.Field.Type = origin.Type
+			} else {
+				// the unit was coerced on write, so keep the stored unit
+				inferred.Field.Type = &arrow.TimestampType{Unit: tsInfType.Unit, TimeZone: tsOtype.TimeZone}
+			}
 		}
 		modified = true
 	case arrow.DURATION:
