@@ -18,16 +18,20 @@ package file_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/stretchr/testify/require"
 )
@@ -217,4 +221,87 @@ func TestPageReaderAfterClose(t *testing.T) {
 	pages, err = file.NewPageReader(valueReader{BufferedReader: s}, 1, compress.Codecs.Uncompressed, nil, nil)
 	require.NoError(t, err)
 	require.NotPanics(t, func() { pages.Reset(valueReader{BufferedReader: s}, 1, compress.Codecs.Uncompressed, nil) })
+}
+
+// Records must not point into a column chunk, whichever codec or decryptor read it.
+func TestRecordsOutliveColumnChunkMemory(t *testing.T) {
+	const key, rows, perGroup = "0123456789012345", 3000, 1000
+	sc := arrow.NewSchema([]arrow.Field{
+		{Name: "i", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "plain", Type: arrow.BinaryTypes.String},
+		{Name: "dict", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	bld := array.NewRecordBuilder(memory.DefaultAllocator, sc)
+	defer bld.Release()
+	for i := range rows {
+		bld.Field(0).(*array.Int64Builder).Append(int64(i))
+		bld.Field(1).(*array.StringBuilder).Append(fmt.Sprintf("value-%d", i))
+		if i%7 == 0 {
+			bld.Field(2).AppendNull()
+		} else {
+			bld.Field(2).(*array.StringBuilder).Append(fmt.Sprintf("d%d", i%5))
+		}
+	}
+	want := bld.NewRecordBatch()
+	defer want.Release()
+
+	for _, codec := range []compress.Compression{compress.Codecs.Uncompressed, compress.Codecs.Snappy, compress.Codecs.Gzip,
+		compress.Codecs.Brotli, compress.Codecs.Zstd, compress.Codecs.Lz4Raw} {
+		for _, version := range []parquet.DataPageVersion{parquet.DataPageV1, parquet.DataPageV2} {
+			for _, encrypted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/v%d/encrypted=%t", codec, version+1, encrypted), func(t *testing.T) {
+					opts := []parquet.WriterProperty{parquet.WithCompression(codec), parquet.WithDataPageVersion(version),
+						parquet.WithDictionaryFor("plain", false), parquet.WithDataPageSize(1 << 10), parquet.WithBatchSize(100),
+						parquet.WithMaxRowGroupLength(perGroup)}
+					if encrypted {
+						opts = append(opts, parquet.WithEncryptionProperties(parquet.NewFileEncryptionProperties(key)))
+					}
+					var out bytes.Buffer
+					w, err := pqarrow.NewFileWriter(sc, &out, parquet.NewWriterProperties(opts...), pqarrow.DefaultWriterProps())
+					require.NoError(t, err)
+					require.NoError(t, w.Write(want))
+					require.NoError(t, w.Close())
+
+					checked := memory.NewCheckedAllocator(memory.DefaultAllocator)
+					defer checked.AssertSize(t, 0)
+					mem := poisonAllocator{checked}
+					props := parquet.NewReaderProperties(mem)
+					if encrypted {
+						props.FileDecryptProps = parquet.NewFileDecryptionProperties(parquet.WithFooterKey(key))
+					}
+					r, err := file.NewParquetReader(bytes.NewReader(out.Bytes()), file.WithReadProps(props))
+					require.NoError(t, err)
+					require.Equal(t, rows/perGroup, r.NumRowGroups())
+					fr, err := pqarrow.NewFileReader(r, pqarrow.ArrowReadProperties{BatchSize: 256}, mem)
+					require.NoError(t, err)
+					rr, err := fr.GetRecordReader(context.Background(), nil, nil)
+					require.NoError(t, err)
+
+					var got []arrow.RecordBatch
+					for rr.Next() {
+						rec := rr.RecordBatch()
+						rec.Retain()
+						got = append(got, rec)
+					}
+					if err := rr.Err(); err != io.EOF {
+						require.NoError(t, err)
+					}
+					rr.Release() // frees and overwrites the last column chunks
+					require.NoError(t, r.Close())
+
+					var n int64
+					for _, rec := range got {
+						slice := want.NewSlice(n, n+rec.NumRows())
+						for c := range slice.Columns() {
+							require.True(t, array.Equal(slice.Column(c), rec.Column(c)), "column %d from row %d", c, n)
+						}
+						n += rec.NumRows()
+						slice.Release()
+						rec.Release()
+					}
+					require.EqualValues(t, rows, n)
+				})
+			}
+		}
+	}
 }
