@@ -49,3 +49,10 @@ jobs:
         uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
         with:
           advanced-security: false
+          # Upstream's workflows are kept as-is, so scan only ours.
+          inputs: >-
+            .github/dependabot.yml
+            .github/workflows/artie-codeql.yml
+            .github/workflows/artie-go.yml
+            .github/workflows/artie-license.yml
+            .github/workflows/artie-zizmor.yml
