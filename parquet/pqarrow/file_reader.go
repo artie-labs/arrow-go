@@ -190,7 +190,7 @@ func readerCtxFromContext(ctx context.Context) readerCtx {
 func (fr *FileReader) ParquetReader() *file.Reader { return fr.rdr }
 
 // GetColumn returns a reader for pulling the data of leaf column index i
-// across all row groups in the file.
+// across all row groups in the file. The caller must release it.
 func (fr *FileReader) GetColumn(ctx context.Context, i int) (*ColumnReader, error) {
 	return fr.getColumnReader(ctx, i, fr.allRowGroupFactory())
 }
@@ -785,6 +785,7 @@ func (ccr ColumnChunkReader) Read(ctx context.Context) (*arrow.Chunked, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer rdr.Release()
 	return ccr.impl.ReadColumn([]int{ccr.rowGroup}, rdr)
 }
 
