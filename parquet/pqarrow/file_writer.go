@@ -428,8 +428,8 @@ func releaseChunkedRecordColumns(columns []*arrow.Chunked) {
 }
 
 // minParallelValues is the batch size, in rows times columns, from which
-// starting workers costs less than it saves. It ignores value width, so small
-// batches of large values are written serially.
+// starting workers costs less than it saves. It ignores value width and list
+// lengths, so small batches of large values or long lists are written serially.
 const minParallelValues = 4096
 
 func (fw *FileWriter) writeRecordBatchColumns(rec arrow.RecordBatch) error {

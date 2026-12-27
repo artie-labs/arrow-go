@@ -388,13 +388,13 @@ func TestFileWriterCloseReleasesBuffersWhenSinkFails(t *testing.T) {
 		{Name: "str", Nullable: true, Type: arrow.BinaryTypes.String},
 	}, nil)
 
-	buildRecord := func(mem memory.Allocator) arrow.RecordBatch {
+	buildRecord := func(mem memory.Allocator, rows int) arrow.RecordBatch {
 		bldr := array.NewRecordBuilder(mem, schema)
 		defer bldr.Release()
 		num := bldr.Field(0).(*array.Int8Builder)
 		dict := bldr.Field(1).(*array.BinaryDictionaryBuilder)
 		str := bldr.Field(2).(*array.StringBuilder)
-		for i := 0; i < 300; i++ {
+		for i := range rows {
 			require.NoError(t, dict.AppendString("value-"+strconv.Itoa(i%10)))
 			str.Append("row-" + strconv.Itoa(i))
 			num.Append(int8(i))
@@ -402,8 +402,8 @@ func TestFileWriterCloseReleasesBuffersWhenSinkFails(t *testing.T) {
 		return bldr.NewRecordBatch()
 	}
 
-	writeFile := func(t *testing.T, mem memory.Allocator, sink io.Writer, buffered bool) error {
-		rec := buildRecord(mem)
+	writeFile := func(t *testing.T, mem memory.Allocator, sink io.Writer, buffered bool, rows int) error {
+		rec := buildRecord(mem, rows)
 		defer rec.Release()
 
 		writer, err := pqarrow.NewFileWriter(schema, sink,
@@ -420,15 +420,23 @@ func TestFileWriterCloseReleasesBuffersWhenSinkFails(t *testing.T) {
 		return errors.Join(err, writer.Close())
 	}
 
-	for _, buffered := range []bool{false, true} {
-		t.Run(fmt.Sprintf("buffered=%t", buffered), func(t *testing.T) {
+	for _, tc := range []struct {
+		buffered bool
+		rows     int
+	}{
+		{buffered: false, rows: 300},
+		{buffered: true, rows: 300},
+		// Enough rows to pass minParallelValues.
+		{buffered: true, rows: 1500},
+	} {
+		t.Run(fmt.Sprintf("buffered=%t/rows=%d", tc.buffered, tc.rows), func(t *testing.T) {
 			var full writeOffsetsSink
-			require.NoError(t, writeFile(t, memory.DefaultAllocator, &full, buffered))
+			require.NoError(t, writeFile(t, memory.DefaultAllocator, &full, tc.buffered, tc.rows))
 
 			for _, limit := range sinkFailureLimits(t, &full) {
 				mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 				sink := &byteLimitSink{limit: limit}
-				err := writeFile(t, mem, sink, buffered)
+				err := writeFile(t, mem, sink, tc.buffered, tc.rows)
 				require.ErrorIs(t, err, errSinkFull, "limit %d", limit)
 				require.True(t, sink.closed, "sink not closed, limit %d", limit)
 				mem.AssertSize(t, 0)
