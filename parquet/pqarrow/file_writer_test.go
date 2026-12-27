@@ -520,14 +520,52 @@ func TestWriteBufferedParallelMatchesSerial(t *testing.T) {
 		props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd), parquet.WithDictionaryDefault(true))
 		w, err := pqarrow.NewFileWriter(schema, &buf, props, pqarrow.DefaultWriterProps())
 		require.NoError(t, err)
-		// Two calls fill the same row group.
+		// All calls fill the same row group. The small batch is always serial.
+		small := rec.NewSlice(0, 10)
+		defer small.Release()
 		require.NoError(t, w.WriteBuffered(rec))
+		require.NoError(t, w.WriteBuffered(small))
 		require.NoError(t, w.WriteBuffered(rec))
 		require.NoError(t, w.Close())
 		return buf.Bytes()
 	}
 
 	assert.Equal(t, write(1), write(4), "parallel column writes must produce the same file as serial ones")
+}
+
+func BenchmarkWriteBuffered(b *testing.B) {
+	const totalRows = 1 << 16
+	for _, cols := range []int{2, 8} {
+		for _, rows := range []int{64, 1024, 8192} {
+			b.Run(fmt.Sprintf("cols=%d/rows=%d", cols, rows), func(b *testing.B) {
+				fields := make([]arrow.Field, cols)
+				for i := range fields {
+					fields[i] = arrow.Field{Name: fmt.Sprintf("c%d", i), Type: arrow.PrimitiveTypes.Int64, Nullable: true}
+				}
+				schema := arrow.NewSchema(fields, nil)
+				bldr := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+				defer bldr.Release()
+				for i := range fields {
+					for r := range rows {
+						bldr.Field(i).(*array.Int64Builder).Append(int64(r * 7919 % 100003))
+					}
+				}
+				rec := bldr.NewRecordBatch()
+				defer rec.Release()
+				props := parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd))
+
+				b.ReportAllocs()
+				for b.Loop() {
+					w, err := pqarrow.NewFileWriter(schema, io.Discard, props, pqarrow.DefaultWriterProps())
+					require.NoError(b, err)
+					for range totalRows / rows {
+						require.NoError(b, w.WriteBuffered(rec))
+					}
+					require.NoError(b, w.Close())
+				}
+			})
+		}
+	}
 }
 
 func TestWriteBufferedParallelEncryptedRoundTrip(t *testing.T) {
@@ -548,8 +586,9 @@ func TestWriteBufferedParallelEncryptedRoundTrip(t *testing.T) {
 	sc := arrow.NewSchema(fields, nil)
 	bldr := array.NewRecordBuilder(mem, sc)
 	defer bldr.Release()
+	// Enough rows to pass minParallelValues.
 	for c := range names {
-		for r := range 1000 {
+		for r := range 2000 {
 			bldr.Field(c).(*array.Int64Builder).Append(int64(r * (c + 1)))
 		}
 	}

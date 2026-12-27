@@ -310,8 +310,8 @@ func (fw *FileWriter) NumRows() int {
 // More memory is utilized compared to Write as the whole row group data is kept in memory before it's written
 // since Parquet files must have an entire column written before writing the next column.
 //
-// When the record fits in the current row group, its columns are encoded and
-// compressed concurrently, up to GOMAXPROCS at a time. The allocator from
+// When the record fits in the current row group and is not small, its columns are
+// encoded and compressed concurrently, up to GOMAXPROCS at a time. The allocator from
 // WithAllocator must be safe for concurrent use.
 func (fw *FileWriter) WriteBuffered(rec arrow.RecordBatch) error {
 	if fw.closed {
@@ -427,9 +427,15 @@ func releaseChunkedRecordColumns(columns []*arrow.Chunked) {
 	}
 }
 
+// minParallelValues is the batch size, in rows times columns, from which
+// starting workers costs less than it saves. It ignores value width, so small
+// batches of large values are written serially.
+const minParallelValues = 4096
+
 func (fw *FileWriter) writeRecordBatchColumns(rec arrow.RecordBatch) error {
 	// Columns of a buffered row group have independent writers.
-	if workers := min(int(rec.NumCols()), runtime.GOMAXPROCS(0)); workers > 1 && fw.rgw.Buffered() {
+	workers := min(int(rec.NumCols()), runtime.GOMAXPROCS(0))
+	if workers > 1 && fw.rgw.Buffered() && rec.NumRows()*rec.NumCols() >= minParallelValues {
 		return fw.writeColumnsParallel(rec, workers)
 	}
 	for i := 0; i < int(rec.NumCols()); i++ {
