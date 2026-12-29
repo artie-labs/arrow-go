@@ -17,8 +17,10 @@
 package parquet
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/internal/utils"
@@ -123,20 +125,70 @@ func (r *ReaderProperties) GetMaxUncompressedPageSize() int64 {
 // GetStream returns a section of the underlying reader based on whether or not BufferedStream is enabled.
 //
 // If BufferedStreamEnabled is true, it creates an io.SectionReader, otherwise it will read the entire section
-// into a buffer in memory and return a bytes.NewReader for that buffer.
+// into memory from the allocator. That reader has a Release method, which frees the memory. Closing a page reader
+// calls it. Other callers must do so themselves when the allocator's memory is not garbage collected:
+//
+//	if s, ok := stream.(interface{ Release() }); ok {
+//		defer s.Release()
+//	}
 func (r *ReaderProperties) GetStream(source io.ReaderAt, start, nbytes int64) (BufferedReader, error) {
 	if r.BufferedStreamEnabled {
 		return utils.NewBufferedReader(io.NewSectionReader(source, start, nbytes), int(min(r.BufferSize, nbytes))), nil
 	}
 
-	data := make([]byte, nbytes)
+	if nbytes < 0 || nbytes > math.MaxInt {
+		return nil, fmt.Errorf("parquet: cannot read a section of %d bytes into memory", nbytes)
+	}
+	mem := r.alloc
+	if mem == nil { // the zero value of ReaderProperties
+		mem = memory.DefaultAllocator
+	}
+	data := mem.Allocate(int(nbytes))
 	n, err := source.ReadAt(data, start)
 	if err != nil {
+		mem.Free(data)
 		return nil, fmt.Errorf("parquet: tried reading from file, but got error: %w", err)
 	}
 	if n != int(nbytes) {
+		mem.Free(data)
 		return nil, fmt.Errorf("parquet: tried reading %d bytes starting at position %d from file but only got %d", nbytes, start, n)
 	}
 
-	return utils.NewByteReader(data), nil
+	return &ownedStream{BufferedReader: utils.NewByteReader(data), mem: mem, data: data}, nil
+}
+
+// ownedStream reads a section held in memory from the reader's allocator.
+type ownedStream struct {
+	BufferedReader
+	mem  memory.Allocator
+	data []byte
+}
+
+// Next returns the next n bytes without copying them, and moves past them. The
+// bytes are valid until Release.
+func (s *ownedStream) Next(n int) ([]byte, error) {
+	view, err := s.Peek(n)
+	if err != nil {
+		if errors.Is(err, io.EOF) && len(view) > 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	_, err = s.Discard(n)
+	return view, err
+}
+
+// Release frees the section. Reading from the stream afterwards fails.
+func (s *ownedStream) Release() {
+	if s.data != nil {
+		s.mem.Free(s.data)
+		s.data = nil
+		s.BufferedReader = utils.NewBufferedReader(io.NewSectionReader(releasedSection{}, 0, math.MaxInt64), 0)
+	}
+}
+
+type releasedSection struct{}
+
+func (releasedSection) ReadAt([]byte, int64) (int, error) {
+	return 0, errors.New("parquet: read from a column chunk after it was released")
 }

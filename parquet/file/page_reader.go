@@ -451,7 +451,16 @@ func (p *serializedPageReader) Close() error {
 		p.dictPageBuffer.Release()
 		p.dataPageBuffer.Release()
 	}
+	releaseStream(p.r)
 	return nil
+}
+
+// releaseStream frees the column chunk when [parquet.ReaderProperties.GetStream]
+// read it into memory.
+func releaseStream(r parquet.BufferedReader) {
+	if s, ok := r.(interface{ Release() }); ok {
+		s.Release()
+	}
 }
 
 func (p *serializedPageReader) init(compressType compress.Compression, ctx *CryptoContext) error {
@@ -490,6 +499,7 @@ func (p *serializedPageReader) init(compressType compress.Compression, ctx *Cryp
 }
 
 // NewPageReader returns a page reader for the data which can be read from the provided reader and compression.
+// The page reader takes over r: Close, or Reset with another reader, releases it if it has a Release method.
 //
 // Deprecated: This function isn't properly safe for public API use and should not be utilized
 // anymore. It will be removed from the public interface soon to prevent usage outside of this package.
@@ -530,6 +540,10 @@ func (p *serializedPageReader) Reset(r parquet.BufferedReader, nrows int64, comp
 	}
 	p.rowsSeen, p.pageOrd, p.nrows = 0, 0, nrows
 	p.curPageHdr, p.curPage, p.err = nil, nil, nil
+	// Only compare a stream that can be released: other readers may not be comparable.
+	if _, ok := p.r.(interface{ Release() }); ok && p.r != r {
+		releaseStream(p.r)
+	}
 	p.r = r
 	p.columnCanStream = false
 
@@ -594,19 +608,24 @@ func (p *serializedPageReader) Page() Page {
 	return p.curPage
 }
 
-func (p *serializedPageReader) decompress(rd io.Reader, lenCompressed int, buf []byte) ([]byte, error) {
-	p.decompressBuffer.ResizeNoShrink(lenCompressed)
+// readCompressed returns the next n bytes of rd. They are valid until the next
+// call or until the page reader is closed.
+func (p *serializedPageReader) readCompressed(rd io.Reader, n int) ([]byte, error) {
+	if s, ok := rd.(interface{ Next(int) ([]byte, error) }); ok {
+		return s.Next(n)
+	}
+	p.decompressBuffer.ResizeNoShrink(n)
+	data := p.decompressBuffer.Bytes()[:n]
+	_, err := io.ReadFull(rd, data)
+	return data, err
+}
 
-	// Read directly into the memory.Buffer's backing slice
-	n, err := io.ReadFull(rd, p.decompressBuffer.Bytes()[:lenCompressed])
+func (p *serializedPageReader) decompress(rd io.Reader, lenCompressed int, buf []byte) ([]byte, error) {
+	data, err := p.readCompressed(rd, lenCompressed)
 	if err != nil {
 		return nil, err
 	}
-	if n != lenCompressed {
-		return nil, fmt.Errorf("parquet: expected to read %d compressed bytes, got %d", lenCompressed, n)
-	}
 
-	data := p.decompressBuffer.Bytes()[:lenCompressed]
 	if p.cryptoCtx.DataDecryptor != nil {
 		data, err = p.cryptoCtx.DataDecryptor.Decrypt(data)
 		if err != nil {
